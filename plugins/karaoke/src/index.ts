@@ -1,17 +1,43 @@
 import { LunaUnload, Tracer } from "@luna/core";
 import { MediaItem, PlayState, redux } from "@luna/lib";
-import { DataStoreService } from "./Settings";
-import { KaraokeBridgeClient, extractTrackLoadPayload, type KaraokeMode } from "./bridgeClient";
+import { DataStoreService, STEM_LEVEL_KEY, STEM_MUTE_KEY, STEM_SOLO_KEY } from "./Settings";
+import {
+	KaraokeBridgeClient,
+	extractTrackLoadPayload,
+	type EngineConfigPayload,
+	type LegacyMode,
+	type StemName,
+} from "./bridgeClient";
 import { KaraokeUi } from "./karaokeUi";
+import { clampPct, computeEffectiveGains, type StemMixState } from "./stems";
 
 export { Settings } from "./Settings";
-export { type KaraokeMode } from "./bridgeClient";
+export { type KaraokeMode, type StemName } from "./bridgeClient";
 export const { trace, errSignal } = Tracer("[karaoke]");
 export const unloads = new Set<LunaUnload>();
 
 let enabled = DataStoreService.enabled ?? false;
-let vocalGainPct = DataStoreService.vocalGain ?? 15;
-let mode: KaraokeMode = (DataStoreService.mode as KaraokeMode) || "karaoke";
+const mix: StemMixState = {
+	levels: {
+		lead: clampPct(DataStoreService.stemLead ?? 15),
+		backing: clampPct(DataStoreService.stemBacking ?? 100),
+		instrumental: clampPct(DataStoreService.stemInst ?? 100),
+	},
+	mutes: {
+		lead: !!DataStoreService.muteLead,
+		backing: !!DataStoreService.muteBacking,
+		instrumental: !!DataStoreService.muteInst,
+	},
+	solos: {
+		lead: !!DataStoreService.soloLead,
+		backing: !!DataStoreService.soloBacking,
+		instrumental: !!DataStoreService.soloInst,
+	},
+};
+let dspOnly = DataStoreService.dspOnly ?? false;
+let denoise = DataStoreService.denoise ?? true;
+/** null until the first status frame tells us whether the engine has the stem mixer (API v2). */
+let engineHasStems: boolean | null = null;
 let useGpu = DataStoreService.useGpu ?? true;
 let autoPreload = DataStoreService.autoPreload ?? true;
 let useLossless = DataStoreService.useLossless ?? false;
@@ -97,14 +123,32 @@ function sendSyncNow(playing: boolean, force = false): void {
 	bridge.sendSync(trackId, t, playing, vol);
 }
 
+/**
+ * Mixer part of the engine config. Engines without the stem mixer (API < 2) get the closest
+ * legacy { mode, vocalGain } pair: lead level as vocalGain, "instrumental" once backing is at or below lead.
+ */
+function buildMixConfig(): Pick<EngineConfigPayload, "mode" | "vocalGain" | "stemGains"> {
+	const gains = computeEffectiveGains(mix);
+	if (engineHasStems === false) {
+		const legacyMode: LegacyMode = dspOnly ? "dsp" : gains.backing <= gains.lead ? "instrumental" : "karaoke";
+		return { mode: legacyMode, vocalGain: gains.lead, stemGains: undefined };
+	}
+	return { mode: dspOnly ? "dsp" : "stems", vocalGain: gains.lead, stemGains: gains };
+}
+
 const bridge = new KaraokeBridgeClient(wsPort, {
-	vocalGain: vocalGainPct / 100,
+	...buildMixConfig(),
 	masterVolume: getMasterVolume(),
-	mode,
 	useGpu,
+	denoise,
 	syncOffsetMs,
 	cacheMaxMb,
 });
+
+function pushMixConfig(): void {
+	bridge.updateConfig(buildMixConfig());
+	ui.syncExternalConfig({ enabled, mix, dspOnly });
+}
 
 let lastPreloadedTrackId: string | null = null;
 
@@ -113,17 +157,13 @@ const ui = new KaraokeUi({
 		DataStoreService.enabled = nextEnabled;
 		setKaraokeEnabled(nextEnabled);
 	},
-	onChangeVocalGainPct: (pct) => {
-		DataStoreService.vocalGain = pct;
-		setVocalGainPct(pct);
-	},
-	onChangeMode: (nextMode) => {
-		DataStoreService.mode = nextMode;
-		setKaraokeMode(nextMode);
-	},
+	onSetStemLevel: (stem, pct) => setStemLevel(stem, pct),
+	onToggleMute: (stem) => toggleStemMute(stem),
+	onToggleSolo: (stem) => toggleStemSolo(stem),
+	onSetDspOnly: (next) => setDspOnly(next),
 	onDownloadModel: (model) => bridge.requestModelDownload(model),
 	onReconnect: () => bridge.reconnectNow(),
-	getInitialState: () => ({ enabled, vocalGainPct, mode, port: wsPort }),
+	getInitialState: () => ({ enabled, mix, dspOnly, port: wsPort }),
 });
 
 async function preloadNextInQueue(): Promise<void> {
@@ -140,7 +180,16 @@ async function preloadNextInQueue(): Promise<void> {
 }
 
 bridge.onStatusChange((status, connected) => {
-	ui.updateStatus(status, connected);
+	if (status) {
+		const hasStems = (status.apiVersion ?? 1) >= 2;
+		if (hasStems !== engineHasStems) {
+			engineHasStems = hasStems;
+			bridge.updateConfig(buildMixConfig());
+		}
+	} else if (!connected) {
+		engineHasStems = null;
+	}
+	ui.updateStatus(status, connected, engineHasStems);
 	if (
 		enabled &&
 		autoPreload &&
@@ -271,7 +320,7 @@ export function setKaraokeEnabled(next: boolean): void {
 		lastSentPlaying = null;
 	}
 	bridge.setEnabled(enabled);
-	ui.syncExternalConfig(enabled, vocalGainPct, mode);
+	ui.syncExternalConfig({ enabled, mix, dspOnly });
 	if (enabled) {
 		MediaItem.fromPlaybackContext().then((item) => {
 			if (enabled && item) void loadMediaItem(item, false);
@@ -279,21 +328,41 @@ export function setKaraokeEnabled(next: boolean): void {
 	}
 }
 
-export function setVocalGainPct(pct: number): void {
-	vocalGainPct = Math.max(0, Math.min(100, Math.round(pct)));
-	bridge.updateConfig({ vocalGain: vocalGainPct / 100 });
-	ui.syncExternalConfig(enabled, vocalGainPct, mode);
+export function setStemLevel(stem: StemName, pct: number): void {
+	const next = clampPct(pct);
+	if (mix.levels[stem] === next) return;
+	mix.levels[stem] = next;
+	DataStoreService[STEM_LEVEL_KEY[stem]] = next;
+	pushMixConfig();
 }
 
-export function setKaraokeMode(nextMode: KaraokeMode): void {
-	mode = nextMode;
-	bridge.updateConfig({ mode });
-	ui.syncExternalConfig(enabled, vocalGainPct, mode);
+export function toggleStemMute(stem: StemName): void {
+	mix.mutes[stem] = !mix.mutes[stem];
+	DataStoreService[STEM_MUTE_KEY[stem]] = mix.mutes[stem];
+	pushMixConfig();
+}
+
+export function toggleStemSolo(stem: StemName): void {
+	mix.solos[stem] = !mix.solos[stem];
+	DataStoreService[STEM_SOLO_KEY[stem]] = mix.solos[stem];
+	pushMixConfig();
+}
+
+export function setDspOnly(next: boolean): void {
+	dspOnly = !!next;
+	DataStoreService.dspOnly = dspOnly;
+	pushMixConfig();
 }
 
 export function setUseGpu(nextUseGpu: boolean): void {
 	useGpu = !!nextUseGpu;
 	bridge.updateConfig({ useGpu });
+}
+
+export function setDenoise(next: boolean): void {
+	denoise = !!next;
+	DataStoreService.denoise = denoise;
+	bridge.updateConfig({ denoise });
 }
 
 export function setAutoPreload(nextPreload: boolean): void {

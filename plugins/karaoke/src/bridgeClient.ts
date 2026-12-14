@@ -1,17 +1,35 @@
 import { Quality, type MediaItem } from "@luna/lib";
 
-export type KaraokeMode = "karaoke" | "instrumental" | "dsp";
+/** Engine processing mode: AI stem mixer or zero-VRAM DSP fallback. */
+export type KaraokeMode = "stems" | "dsp";
+
+/** Modes understood by karaoke-engine builds older than API v2 (no stem mixer). */
+export type LegacyMode = "karaoke" | "instrumental" | "dsp";
+
+export type StemName = "lead" | "backing" | "instrumental";
+
+/** Per-stem gains, 0..1. */
+export interface StemGains {
+	lead: number;
+	backing: number;
+	instrumental: number;
+}
 
 export interface EngineStatus {
 	type: "status";
+	/** Present (2+) on engines with the 3-stem mixer. */
+	apiVersion?: number;
 	enabled: boolean;
 	state: "idle" | "loading" | "dsp_bridge" | "ai_active" | "error";
 	provider: string;
-	mode: KaraokeMode;
+	mode: string;
 	vocalGain: number;
+	stemGains?: StemGains;
 	masterVolume: number;
 	trackId: string;
 	separatedPct: number;
+	instRequested?: boolean;
+	instSeparatedPct?: number;
 	fromCache?: boolean;
 	cacheEntries?: number;
 	cacheMb?: number;
@@ -39,8 +57,11 @@ export interface TrackLoadPayload {
 export interface EngineConfigPayload {
 	vocalGain: number;
 	masterVolume: number;
-	mode: KaraokeMode;
+	mode: KaraokeMode | LegacyMode;
+	stemGains?: StemGains;
 	useGpu: boolean;
+	/** UVR-style (f(x) - f(-x)) / 2 pass that removes the model hiss floor (2x inference). */
+	denoise?: boolean;
 	syncOffsetMs: number;
 	cacheMaxMb?: number;
 }

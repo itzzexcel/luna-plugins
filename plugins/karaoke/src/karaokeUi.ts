@@ -1,17 +1,45 @@
-import type { EngineStatus, KaraokeMode } from "./bridgeClient";
+import type { EngineStatus, StemName } from "./bridgeClient";
+import {
+	STEMS,
+	STEM_LABELS,
+	computeEffectiveGains,
+	isStemAudible,
+	needsInstrumentalModel,
+	type StemMixState,
+} from "./stems";
+
+export interface KaraokeUiState {
+	enabled: boolean;
+	mix: StemMixState;
+	dspOnly: boolean;
+}
 
 export interface KaraokeUiCallbacks {
 	onToggleEnabled: (enabled: boolean) => void;
-	onChangeVocalGainPct: (pct: number) => void;
-	onChangeMode: (mode: KaraokeMode) => void;
+	onSetStemLevel: (stem: StemName, pct: number) => void;
+	onToggleMute: (stem: StemName) => void;
+	onToggleSolo: (stem: StemName) => void;
+	onSetDspOnly: (dspOnly: boolean) => void;
 	onDownloadModel: (model: "karaoke" | "instrumental") => void;
 	onReconnect: () => void;
-	getInitialState: () => {
-		enabled: boolean;
-		vocalGainPct: number;
-		mode: KaraokeMode;
-		port: number;
-	};
+	getInitialState: () => KaraokeUiState & { port: number };
+}
+
+const RELEASES_URL = "https://github.com/itzzexcel/karaoke-engine/releases/latest";
+
+const MODEL_LABELS: Record<"karaoke" | "instrumental", string> = {
+	karaoke: "Download KARA_2 model (vocal split)",
+	instrumental: "Download Inst_HQ_3 model (backing split)",
+};
+
+interface StemRow {
+	root: HTMLDivElement;
+	muteBtn: HTMLButtonElement;
+	soloBtn: HTMLButtonElement;
+	valueLabel: HTMLSpanElement;
+	slider: HTMLDivElement;
+	fill: HTMLDivElement;
+	thumb: HTMLDivElement;
 }
 
 const STYLE_ID = "karaoke-geist-styles";
@@ -78,7 +106,7 @@ const GEIST_CSS = `
 		position: fixed;
 		right: 24px;
 		bottom: 84px;
-		width: 248px;
+		width: 288px;
 		z-index: 999990;
 		display: none;
 		flex-direction: column;
@@ -167,23 +195,6 @@ const GEIST_CSS = `
 		background: #0a0a0a;
 	}
 
-	.krk-level-sec {
-		display: flex;
-		flex-direction: column;
-		gap: 8px;
-		padding: 12px;
-		border-bottom: 1px solid #1a1a1a;
-	}
-	.krk-level-row {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-	}
-	.krk-label {
-		font-size: 11px;
-		font-weight: 400;
-		color: #888888;
-	}
 	.krk-val {
 		font-size: 12px;
 		font-weight: 500;
@@ -236,35 +247,6 @@ const GEIST_CSS = `
 		transform: scale(1.12);
 	}
 
-	.krk-chips {
-		display: grid;
-		grid-template-columns: repeat(4, 1fr);
-		gap: 4px;
-	}
-	.krk-chip {
-		height: 24px;
-		padding: 0;
-		border-radius: 6px;
-		border: 1px solid #222222;
-		background: #141414;
-		color: #888888;
-		font-family: inherit;
-		font-size: 11px;
-		font-weight: 400;
-		cursor: pointer;
-		transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
-	}
-	.krk-chip:hover {
-		background: #1c1c1c;
-		color: #ededed;
-	}
-	.krk-chip[data-active="true"] {
-		background: #ededed;
-		border-color: #ededed;
-		color: #0a0a0a;
-		font-weight: 500;
-	}
-
 	.krk-foot {
 		display: flex;
 		flex-direction: column;
@@ -273,7 +255,7 @@ const GEIST_CSS = `
 	}
 	.krk-seg {
 		display: grid;
-		grid-template-columns: repeat(3, 1fr);
+		grid-template-columns: repeat(2, 1fr);
 		gap: 2px;
 		padding: 2px;
 		border-radius: 7px;
@@ -370,10 +352,89 @@ const GEIST_CSS = `
 	.krk-retry-btn:hover {
 		opacity: 0.88;
 	}
+
+	.krk-mixer {
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 12px;
+		border-bottom: 1px solid #1a1a1a;
+	}
+	.krk-stem {
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
+		transition: opacity 120ms ease;
+	}
+	.krk-stem[data-audible="false"] {
+		opacity: 0.45;
+	}
+	.krk-stem[data-dimmed="true"] .krk-slider {
+		opacity: 0.5;
+	}
+	.krk-stem-head {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+	}
+	.krk-stem-name {
+		flex: 1;
+		min-width: 0;
+		font-size: 11px;
+		font-weight: 500;
+		color: #d4d4d4;
+		white-space: nowrap;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+	.krk-stem-btn {
+		width: 20px;
+		height: 18px;
+		padding: 0;
+		border-radius: 4px;
+		border: 1px solid #262626;
+		background: #141414;
+		color: #777777;
+		font-family: inherit;
+		font-size: 10px;
+		font-weight: 600;
+		line-height: 1;
+		cursor: pointer;
+		flex-shrink: 0;
+		transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+	}
+	.krk-stem-btn:hover {
+		color: #ededed;
+		border-color: #3a3a3a;
+	}
+	.krk-stem-btn[data-kind="mute"][data-active="true"] {
+		background: #ef4444;
+		border-color: #ef4444;
+		color: #0a0a0a;
+	}
+	.krk-stem-btn[data-kind="solo"][data-active="true"] {
+		background: #eab308;
+		border-color: #eab308;
+		color: #0a0a0a;
+	}
+	.krk-stem .krk-val {
+		width: 34px;
+		text-align: right;
+		flex-shrink: 0;
+	}
+	.krk-hint {
+		display: none;
+		font-size: 11px;
+		line-height: 1.35;
+		color: #888888;
+	}
+	.krk-hint a {
+		color: #ededed;
+	}
 `;
 
 /**
- * Minimal Vercel / Geist vocal control footer button and popover.
+ * Minimal Vercel / Geist footer button and Moises-style 3-stem mixer popover.
  */
 export class KaraokeUi {
 	private callbacks: KaraokeUiCallbacks;
@@ -384,42 +445,36 @@ export class KaraokeUi {
 	private enableToggle!: HTMLButtonElement;
 	private statusDot!: HTMLSpanElement;
 	private statusText!: HTMLSpanElement;
-	private modeButtons!: Record<KaraokeMode, HTMLButtonElement>;
-
-	private sliderEl!: HTMLDivElement;
-	private sliderFill!: HTMLDivElement;
-	private sliderThumb!: HTMLDivElement;
-	private sliderValueLabel!: HTMLSpanElement;
-	private presetButtons: HTMLButtonElement[] = [];
+	private stemRows!: Record<StemName, StemRow>;
+	private aiModeBtn!: HTMLButtonElement;
+	private dspModeBtn!: HTMLButtonElement;
 
 	private downloadBox!: HTMLDivElement;
 	private downloadBtn!: HTMLButtonElement;
 	private downloadTrack!: HTMLDivElement;
 	private downloadBar!: HTMLDivElement;
 	private offlineBanner!: HTMLDivElement;
+	private legacyHint!: HTMLDivElement;
 
 	private domObserver: MutationObserver | null = null;
 	private mountCheckTimer: number | null = null;
 	private isOpen = false;
-	private isDraggingSlider = false;
 	private destroyed = false;
 
-	private currentEnabled = false;
-	private currentVocalGainPct = 15;
-	private currentMode: KaraokeMode = "karaoke";
+	private state: KaraokeUiState;
+	private neededModel: "karaoke" | "instrumental" | null = null;
 	private latestStatus: EngineStatus | null = null;
 	private latestConnected = false;
+	private engineHasStems: boolean | null = null;
 
 	constructor(callbacks: KaraokeUiCallbacks) {
 		this.callbacks = callbacks;
 		const init = callbacks.getInitialState();
-		this.currentEnabled = init.enabled;
-		this.currentVocalGainPct = init.vocalGainPct;
-		this.currentMode = init.mode;
+		this.state = { enabled: init.enabled, mix: init.mix, dspOnly: init.dspOnly };
 
 		this.styleEl = this.ensureStyles();
 		this.micButton = this.createMicButton();
-		this.popover = this.createPopover();
+		this.popover = this.createPopover(init.port);
 
 		document.body.appendChild(this.popover);
 		document.addEventListener("pointerdown", this.handleOutsidePointerDown, true);
@@ -453,7 +508,7 @@ export class KaraokeUi {
 		const btn = document.createElement("button");
 		btn.type = "button";
 		btn.className = "krk-mic-btn";
-		btn.title = "Vocals";
+		btn.title = "Stems";
 		btn.setAttribute("data-test", "karaoke-sing-toggle");
 		btn.setAttribute("data-active", "false");
 		btn.innerHTML = `
@@ -471,7 +526,7 @@ export class KaraokeUi {
 		return btn;
 	}
 
-	private createPopover(): HTMLDivElement {
+	private createPopover(port: number): HTMLDivElement {
 		const pop = document.createElement("div");
 		pop.className = "krk-pop";
 
@@ -484,7 +539,7 @@ export class KaraokeUi {
 
 		const title = document.createElement("span");
 		title.className = "krk-title";
-		title.textContent = "Vocals";
+		title.textContent = "Stems";
 
 		const statusRow = document.createElement("span");
 		statusRow.className = "krk-status";
@@ -502,14 +557,14 @@ export class KaraokeUi {
 		this.enableToggle.type = "button";
 		this.enableToggle.className = "krk-switch";
 		this.enableToggle.setAttribute("role", "switch");
-		this.enableToggle.setAttribute("aria-label", "Toggle live vocal control");
-		this.enableToggle.setAttribute("aria-checked", String(this.currentEnabled));
+		this.enableToggle.setAttribute("aria-label", "Toggle live stem control");
+		this.enableToggle.setAttribute("aria-checked", String(this.state.enabled));
 		const thumb = document.createElement("span");
 		thumb.className = "krk-switch-thumb";
 		this.enableToggle.appendChild(thumb);
 		this.enableToggle.addEventListener("click", () => {
-			this.currentEnabled = !this.currentEnabled;
-			this.callbacks.onToggleEnabled(this.currentEnabled);
+			this.state.enabled = !this.state.enabled;
+			this.callbacks.onToggleEnabled(this.state.enabled);
 			this.render();
 		});
 
@@ -517,88 +572,37 @@ export class KaraokeUi {
 		header.appendChild(this.enableToggle);
 		pop.appendChild(header);
 
-		// Level slider section
-		const levelSec = document.createElement("div");
-		levelSec.className = "krk-level-sec";
-
-		const levelRow = document.createElement("div");
-		levelRow.className = "krk-level-row";
-
-		const levelLabel = document.createElement("span");
-		levelLabel.className = "krk-label";
-		levelLabel.textContent = "Level";
-
-		this.sliderValueLabel = document.createElement("span");
-		this.sliderValueLabel.className = "krk-val";
-		this.sliderValueLabel.textContent = `${this.currentVocalGainPct}%`;
-
-		levelRow.appendChild(levelLabel);
-		levelRow.appendChild(this.sliderValueLabel);
-		levelSec.appendChild(levelRow);
-
-		this.sliderEl = document.createElement("div");
-		this.sliderEl.className = "krk-slider";
-		this.sliderEl.tabIndex = 0;
-		this.sliderEl.setAttribute("role", "slider");
-		this.sliderEl.setAttribute("aria-label", "Vocal level");
-		this.sliderEl.setAttribute("aria-valuemin", "0");
-		this.sliderEl.setAttribute("aria-valuemax", "100");
-		this.sliderEl.setAttribute("aria-valuenow", String(this.currentVocalGainPct));
-
-		const rail = document.createElement("div");
-		rail.className = "krk-slider-rail";
-
-		this.sliderFill = document.createElement("div");
-		this.sliderFill.className = "krk-slider-fill";
-
-		this.sliderThumb = document.createElement("div");
-		this.sliderThumb.className = "krk-slider-thumb";
-
-		rail.appendChild(this.sliderFill);
-		rail.appendChild(this.sliderThumb);
-		this.sliderEl.appendChild(rail);
-		this.attachSliderHandlers();
-		levelSec.appendChild(this.sliderEl);
-
-		const chips = document.createElement("div");
-		chips.className = "krk-chips";
-		for (const pct of [0, 15, 50, 100]) {
-			const cBtn = document.createElement("button");
-			cBtn.type = "button";
-			cBtn.className = "krk-chip";
-			cBtn.dataset.pct = String(pct);
-			cBtn.textContent = `${pct}%`;
-			cBtn.addEventListener("click", () => this.commitVocalGain(pct));
-			this.presetButtons.push(cBtn);
-			chips.appendChild(cBtn);
+		// Mixer: one row per stem
+		const mixer = document.createElement("div");
+		mixer.className = "krk-mixer";
+		const rows = {} as Record<StemName, StemRow>;
+		for (const stem of STEMS) {
+			rows[stem] = this.createStemRow(stem);
+			mixer.appendChild(rows[stem].root);
 		}
-		levelSec.appendChild(chips);
-		pop.appendChild(levelSec);
+		this.stemRows = rows;
+		pop.appendChild(mixer);
 
-		// Footer: segmented mode + optional download/offline row
+		// Footer: AI / DSP segment + download / legacy / offline rows
 		const foot = document.createElement("div");
 		foot.className = "krk-foot";
 
 		const modeBar = document.createElement("div");
 		modeBar.className = "krk-seg";
-		const makeModeBtn = (mode: KaraokeMode, label: string): HTMLButtonElement => {
+		const makeModeBtn = (label: string, dsp: boolean): HTMLButtonElement => {
 			const b = document.createElement("button");
 			b.type = "button";
 			b.className = "krk-seg-btn";
 			b.textContent = label;
 			b.addEventListener("click", () => {
-				this.currentMode = mode;
-				this.callbacks.onChangeMode(mode);
-				this.render();
+				if (this.state.dspOnly === dsp) return;
+				this.callbacks.onSetDspOnly(dsp);
 			});
 			modeBar.appendChild(b);
 			return b;
 		};
-		this.modeButtons = {
-			karaoke: makeModeBtn("karaoke", "Karaoke"),
-			instrumental: makeModeBtn("instrumental", "Inst"),
-			dsp: makeModeBtn("dsp", "DSP"),
-		};
+		this.aiModeBtn = makeModeBtn("AI Stems", false);
+		this.dspModeBtn = makeModeBtn("DSP", true);
 		foot.appendChild(modeBar);
 
 		this.downloadBox = document.createElement("div");
@@ -607,10 +611,9 @@ export class KaraokeUi {
 		this.downloadBtn = document.createElement("button");
 		this.downloadBtn.type = "button";
 		this.downloadBtn.className = "krk-dl-btn";
-		this.downloadBtn.textContent = "Download model (~65 MB)";
+		this.downloadBtn.textContent = MODEL_LABELS.karaoke;
 		this.downloadBtn.addEventListener("click", () => {
-			const target = this.currentMode === "instrumental" ? "instrumental" : "karaoke";
-			this.callbacks.onDownloadModel(target);
+			if (this.neededModel) this.callbacks.onDownloadModel(this.neededModel);
 		});
 
 		this.downloadTrack = document.createElement("div");
@@ -623,10 +626,21 @@ export class KaraokeUi {
 		this.downloadBox.appendChild(this.downloadTrack);
 		foot.appendChild(this.downloadBox);
 
+		this.legacyHint = document.createElement("div");
+		this.legacyHint.className = "krk-hint";
+		this.legacyHint.append("Backing and Instrumental faders need karaoke-engine with stem support. ");
+		const updateLink = document.createElement("a");
+		updateLink.href = RELEASES_URL;
+		updateLink.target = "_blank";
+		updateLink.rel = "noopener noreferrer";
+		updateLink.textContent = "Update";
+		this.legacyHint.appendChild(updateLink);
+		foot.appendChild(this.legacyHint);
+
 		this.offlineBanner = document.createElement("div");
 		this.offlineBanner.className = "krk-offline";
 		const offlineText = document.createElement("span");
-		offlineText.textContent = `Engine offline · :${this.callbacks.getInitialState().port}`;
+		offlineText.textContent = `Engine offline · :${port}`;
 		const actionsWrap = document.createElement("div");
 		actionsWrap.style.display = "flex";
 		actionsWrap.style.alignItems = "center";
@@ -639,7 +653,7 @@ export class KaraokeUi {
 		getBtn.style.alignItems = "center";
 		getBtn.style.background = "#262626";
 		getBtn.style.color = "#ededed";
-		getBtn.href = "https://github.com/itzzexcel/karaoke-engine/releases/latest";
+		getBtn.href = RELEASES_URL;
 		getBtn.target = "_blank";
 		getBtn.rel = "noopener noreferrer";
 		getBtn.textContent = "Get .exe";
@@ -660,60 +674,115 @@ export class KaraokeUi {
 		return pop;
 	}
 
-	private commitVocalGain(pct: number): void {
-		const clamped = Math.max(0, Math.min(100, Math.round(pct)));
-		this.currentVocalGainPct = clamped;
-		this.callbacks.onChangeVocalGainPct(clamped);
-		this.render();
+	private createStemRow(stem: StemName): StemRow {
+		const root = document.createElement("div");
+		root.className = "krk-stem";
+
+		const head = document.createElement("div");
+		head.className = "krk-stem-head";
+
+		const name = document.createElement("span");
+		name.className = "krk-stem-name";
+		name.textContent = STEM_LABELS[stem];
+
+		const makeToggle = (kind: "mute" | "solo", label: string, tip: string, onClick: () => void): HTMLButtonElement => {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className = "krk-stem-btn";
+			b.dataset.kind = kind;
+			b.textContent = label;
+			b.title = tip;
+			b.setAttribute("aria-label", `${tip} ${STEM_LABELS[stem]}`);
+			b.addEventListener("click", onClick);
+			return b;
+		};
+		const muteBtn = makeToggle("mute", "M", "Mute", () => this.callbacks.onToggleMute(stem));
+		const soloBtn = makeToggle("solo", "S", "Solo", () => this.callbacks.onToggleSolo(stem));
+
+		const valueLabel = document.createElement("span");
+		valueLabel.className = "krk-val";
+
+		head.appendChild(name);
+		head.appendChild(valueLabel);
+		head.appendChild(muteBtn);
+		head.appendChild(soloBtn);
+		root.appendChild(head);
+
+		const slider = document.createElement("div");
+		slider.className = "krk-slider";
+		slider.tabIndex = 0;
+		slider.setAttribute("role", "slider");
+		slider.setAttribute("aria-label", `${STEM_LABELS[stem]} level`);
+		slider.setAttribute("aria-valuemin", "0");
+		slider.setAttribute("aria-valuemax", "100");
+
+		const rail = document.createElement("div");
+		rail.className = "krk-slider-rail";
+		const fill = document.createElement("div");
+		fill.className = "krk-slider-fill";
+		const thumb = document.createElement("div");
+		thumb.className = "krk-slider-thumb";
+		rail.appendChild(fill);
+		rail.appendChild(thumb);
+		slider.appendChild(rail);
+		root.appendChild(slider);
+
+		this.attachSliderHandlers(slider, stem);
+		return { root, muteBtn, soloBtn, valueLabel, slider, fill, thumb };
 	}
 
-	private attachSliderHandlers(): void {
+	private commitLevel(stem: StemName, pct: number): void {
+		this.callbacks.onSetStemLevel(stem, Math.max(0, Math.min(100, Math.round(pct))));
+	}
+
+	private attachSliderHandlers(slider: HTMLDivElement, stem: StemName): void {
+		let dragging = false;
+		const current = () => this.state.mix.levels[stem];
 		const updateFromClientX = (clientX: number) => {
-			const rect = this.sliderEl.getBoundingClientRect();
+			const rect = slider.getBoundingClientRect();
 			if (rect.width <= 0) return;
-			const ratio = (clientX - rect.left) / rect.width;
-			this.commitVocalGain(ratio * 100);
+			this.commitLevel(stem, ((clientX - rect.left) / rect.width) * 100);
 		};
 
-		this.sliderEl.addEventListener("pointerdown", (e) => {
-			this.isDraggingSlider = true;
-			this.sliderEl.setAttribute("data-dragging", "true");
-			try { this.sliderEl.setPointerCapture(e.pointerId); } catch { }
+		slider.addEventListener("pointerdown", (e) => {
+			dragging = true;
+			slider.setAttribute("data-dragging", "true");
+			try { slider.setPointerCapture(e.pointerId); } catch { }
 			updateFromClientX(e.clientX);
 		});
-		this.sliderEl.addEventListener("pointermove", (e) => {
-			if (this.isDraggingSlider) updateFromClientX(e.clientX);
+		slider.addEventListener("pointermove", (e) => {
+			if (dragging) updateFromClientX(e.clientX);
 		});
 		const endDrag = (e: PointerEvent) => {
-			if (!this.isDraggingSlider) return;
-			this.isDraggingSlider = false;
-			this.sliderEl.removeAttribute("data-dragging");
-			try { this.sliderEl.releasePointerCapture(e.pointerId); } catch { }
+			if (!dragging) return;
+			dragging = false;
+			slider.removeAttribute("data-dragging");
+			try { slider.releasePointerCapture(e.pointerId); } catch { }
 		};
-		this.sliderEl.addEventListener("pointerup", endDrag);
-		this.sliderEl.addEventListener("pointercancel", endDrag);
+		slider.addEventListener("pointerup", endDrag);
+		slider.addEventListener("pointercancel", endDrag);
 
-		this.sliderEl.addEventListener("wheel", (e) => {
+		slider.addEventListener("wheel", (e) => {
 			e.preventDefault();
 			const mag = e.shiftKey ? 2 : 5;
 			const dir = e.deltaY < 0 || e.deltaX > 0 ? 1 : -1;
-			this.commitVocalGain(this.currentVocalGainPct + dir * mag);
+			this.commitLevel(stem, current() + dir * mag);
 		}, { passive: false });
 
-		this.sliderEl.addEventListener("keydown", (e) => {
+		slider.addEventListener("keydown", (e) => {
 			const step = e.shiftKey ? 10 : 5;
 			if (e.key === "ArrowRight" || e.key === "ArrowUp") {
 				e.preventDefault();
-				this.commitVocalGain(this.currentVocalGainPct + step);
+				this.commitLevel(stem, current() + step);
 			} else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
 				e.preventDefault();
-				this.commitVocalGain(this.currentVocalGainPct - step);
+				this.commitLevel(stem, current() - step);
 			} else if (e.key === "Home") {
 				e.preventDefault();
-				this.commitVocalGain(0);
+				this.commitLevel(stem, 0);
 			} else if (e.key === "End") {
 				e.preventDefault();
-				this.commitVocalGain(100);
+				this.commitLevel(stem, 100);
 			}
 		});
 	}
@@ -772,55 +841,70 @@ export class KaraokeUi {
 		}
 	};
 
-	public syncExternalConfig(enabled: boolean, vocalGainPct: number, mode: KaraokeMode): void {
-		this.currentEnabled = enabled;
-		this.currentVocalGainPct = vocalGainPct;
-		this.currentMode = mode;
+	public syncExternalConfig(state: KaraokeUiState): void {
+		this.state = { enabled: state.enabled, mix: state.mix, dspOnly: state.dspOnly };
 		this.render();
 	}
 
-	public updateStatus(status: EngineStatus | null, connected: boolean): void {
+	public updateStatus(status: EngineStatus | null, connected: boolean, engineHasStems: boolean | null = null): void {
 		this.latestStatus = status;
 		this.latestConnected = connected;
+		this.engineHasStems = engineHasStems;
 		this.render();
+	}
+
+	private renderMixer(): void {
+		const { mix, dspOnly, enabled } = this.state;
+		for (const stem of STEMS) {
+			const row = this.stemRows[stem];
+			const pct = mix.levels[stem];
+			const audible = isStemAudible(mix, stem);
+			row.root.setAttribute("data-audible", String(audible));
+			// DSP mode only splits "vocals vs rest"; Backing/Instrumental faders do nothing there
+			row.root.setAttribute("data-dimmed", String(dspOnly && stem !== "lead"));
+			row.fill.style.width = `${pct}%`;
+			row.fill.style.background = enabled ? "#ededed" : "#525252";
+			row.thumb.style.left = `${pct}%`;
+			row.thumb.style.background = enabled ? "#ededed" : "#888888";
+			row.slider.setAttribute("aria-valuenow", String(pct));
+			row.valueLabel.textContent = `${pct}%`;
+			row.muteBtn.setAttribute("data-active", String(mix.mutes[stem]));
+			row.muteBtn.setAttribute("aria-pressed", String(mix.mutes[stem]));
+			row.soloBtn.setAttribute("data-active", String(mix.solos[stem]));
+			row.soloBtn.setAttribute("aria-pressed", String(mix.solos[stem]));
+		}
+
+		this.aiModeBtn.setAttribute("data-active", String(!dspOnly));
+		this.dspModeBtn.setAttribute("data-active", String(dspOnly));
 	}
 
 	private render(): void {
-		this.micButton.setAttribute("data-active", String(this.currentEnabled));
-		this.enableToggle.setAttribute("aria-checked", String(this.currentEnabled));
-
-		const pct = this.currentVocalGainPct;
-		this.sliderFill.style.width = `${pct}%`;
-		this.sliderFill.style.background = this.currentEnabled ? "#ededed" : "#525252";
-		this.sliderThumb.style.left = `${pct}%`;
-		this.sliderThumb.style.background = this.currentEnabled ? "#ededed" : "#888888";
-		this.sliderEl.setAttribute("aria-valuenow", String(pct));
-		this.sliderValueLabel.textContent = `${pct}%`;
-
-		for (const pBtn of this.presetButtons) {
-			const active = Number(pBtn.dataset.pct) === pct;
-			pBtn.setAttribute("data-active", String(active));
-		}
-
-		(["karaoke", "instrumental", "dsp"] as KaraokeMode[]).forEach((m) => {
-			this.modeButtons[m].setAttribute("data-active", String(this.currentMode === m));
-		});
+		this.micButton.setAttribute("data-active", String(this.state.enabled));
+		this.enableToggle.setAttribute("aria-checked", String(this.state.enabled));
+		this.renderMixer();
 
 		if (!this.latestConnected) {
 			this.statusDot.style.background = "#ef4444";
 			this.statusText.textContent = "Offline";
 			this.offlineBanner.style.display = "flex";
 			this.downloadBox.style.display = "none";
+			this.legacyHint.style.display = "none";
 			return;
 		}
 
 		this.offlineBanner.style.display = "none";
+		this.legacyHint.style.display = this.engineHasStems === false && !this.state.dspOnly ? "block" : "none";
+
 		const st = this.latestStatus;
 		if (!st) {
 			this.statusDot.style.background = "#525252";
 			this.statusText.textContent = "Connected";
+			this.downloadBox.style.display = "none";
 			return;
 		}
+
+		const instPending = !!st.instRequested && (st.instSeparatedPct ?? 0) < 100;
+		const instSuffix = instPending ? ` · Inst ${st.instSeparatedPct ?? 0}%` : "";
 
 		if (st.error) {
 			this.statusDot.style.background = "#ef4444";
@@ -832,10 +916,10 @@ export class KaraokeUi {
 			this.statusDot.style.background = "#eab308";
 			this.statusText.textContent = st.separatedPct > 0 ? `Preparing · ${st.separatedPct}%` : "Preparing...";
 		} else if (st.state === "ai_active") {
-			this.statusDot.style.background = "#22c55e";
+			this.statusDot.style.background = instPending ? "#eab308" : "#22c55e";
 			const label = st.fromCache ? "Cached" : st.provider;
-			this.statusText.textContent = `${label} · ${st.separatedPct}%`;
-		} else if (this.currentMode === "dsp") {
+			this.statusText.textContent = `${label} · ${st.separatedPct}%${instSuffix}`;
+		} else if (this.state.dspOnly) {
 			this.statusDot.style.background = "#ededed";
 			this.statusText.textContent = "DSP";
 		} else {
@@ -843,11 +927,8 @@ export class KaraokeUi {
 			this.statusText.textContent = `DSP · ${st.separatedPct}%`;
 		}
 
-		const needsModel =
-			(this.currentMode === "karaoke" && !st.modelInstalled.karaoke) ||
-			(this.currentMode === "instrumental" && !st.modelInstalled.instrumental);
-
-		if (needsModel) {
+		this.neededModel = this.computeNeededModel(st);
+		if (this.neededModel) {
 			this.downloadBox.style.display = "flex";
 			if (st.downloadProgress >= 0) {
 				const dlPct = Math.round(st.downloadProgress * 100);
@@ -857,12 +938,23 @@ export class KaraokeUi {
 				this.downloadBtn.disabled = true;
 			} else {
 				this.downloadTrack.style.display = "none";
-				this.downloadBtn.textContent = "Download model (~65 MB)";
+				this.downloadBtn.textContent = MODEL_LABELS[this.neededModel];
 				this.downloadBtn.disabled = false;
 			}
 		} else {
 			this.downloadBox.style.display = "none";
 		}
+	}
+
+	/** KARA_2 is always needed for AI stems; Inst_HQ_3 only once Backing and Instrumental differ. */
+	private computeNeededModel(st: EngineStatus): "karaoke" | "instrumental" | null {
+		if (this.state.dspOnly) return null;
+		if (!st.modelInstalled.karaoke) return "karaoke";
+		const gains = computeEffectiveGains(this.state.mix);
+		const wantsInst = this.engineHasStems === false
+			? gains.backing <= gains.lead // legacy engine "instrumental" mode
+			: needsInstrumentalModel(gains);
+		return wantsInst && !st.modelInstalled.instrumental ? "instrumental" : null;
 	}
 
 	public destroy(): void {
