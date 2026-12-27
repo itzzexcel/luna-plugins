@@ -12,6 +12,8 @@ import {
 	retrieveCoverArtDataUnified,
 } from "./ui-interface";
 import { AppleFluidRenderer } from "./appleFluidRenderer";
+import { LiveBeatDetector, PulseSpring } from "./beatPulse";
+import { LiveRhythm, VignettePulse, type RhythmFrame } from "./rhythm";
 
 export interface AudioAnalysis {
 	version?: number;
@@ -34,10 +36,28 @@ export interface AudioAnalysis {
 		};
 	};
 	bpm?: number;
+	/** Rise of the kick drum range since the previous frame (live packets, reactivo 0.4+). */
+	kick?: number;
+	/** Strength (0..1) of a beat due now, already picked (preloaded frames). */
+	beat?: number;
+	/** Beat of the vignette, already placed (preloaded frames). */
+	rhythm?: RhythmFrame;
 	utime?: number | bigint;
 }
 
+/** Preloaded analysis for the playing track. Returns the frames due now, or null to use the live packets. */
+export interface AnalysisSource {
+	poll(nowMs: number): AudioAnalysis[] | null;
+	/** Tempo published for the playing song, 0 when unknown. */
+	readonly songBpm: number;
+	/** Correction applied to the player's position, in milliseconds. */
+	readonly syncMs: number;
+	/** Receives the kick of every live packet, also while preloaded frames are in use. */
+	observeLive(kick: number | undefined, nowMs: number): void;
+}
+
 export interface AudioVisualiserOptions {
+	analysisSource?: AnalysisSource | null;
 	wsUrl?: string;
 	autoReconnect?: boolean;
 	maxReconnectAttempts?: number;
@@ -64,6 +84,8 @@ export interface VisualiserDebugState {
 	wsConnected: boolean;
 	wsReadyState: number;
 	lastPacketAgeMs: number;
+	usingPreload: boolean;
+	syncMs: number;
 	isNowPlayingVisible: boolean;
 	animationRunning: boolean;
 	fps: number;
@@ -80,6 +102,7 @@ export interface VisualiserDebugState {
 		bass: number;
 		energy: number;
 		treble: number;
+		pulse: number;
 		flowVelocity: number;
 		fluidPhase: number;
 		bpm: number;
@@ -342,6 +365,12 @@ export class AudioDynamicsEngine {
 	public energySpring = new DampedSpring(0.11, 0.28);          // Luminous ambient energy swell
 	public trebleSpring = new DampedSpring(0.048, 0.14);         // Crisp treble transient shimmer
 	public flowVelocitySpring = new DampedSpring(0.075, 0.42);   // Smooth forward fluid momentum surge on kicks
+	public pulse = new PulseSpring();                            // Discrete swell on each beat
+	private liveBeats = new LiveBeatDetector();
+	public vignette = new VignettePulse();                       // Follows the song's beat, only drives the vignette and glow
+	private liveRhythm = new LiveRhythm();
+	private hasRhythm = false;
+	public rhythmBPM: number = 0;
 
 	public fluidPhase: number = 0;
 	public swirlPhase: number = 0;
@@ -366,7 +395,7 @@ export class AudioDynamicsEngine {
 		this.energySpring.setAsymmetricTimes(0.11 / bpmScale, 0.26 / bpmScale);
 	}
 
-	updateAudio(analysis: AudioAnalysis, trackedBassIntensity: number, intensityMultiplier = 1): void {
+	updateAudio(analysis: AudioAnalysis, trackedBassIntensity: number, intensityMultiplier = 1, songBpm = 0): void {
 		if (analysis.bpm && analysis.bpm > 0) {
 			this.setBPM(analysis.bpm);
 		}
@@ -380,6 +409,24 @@ export class AudioDynamicsEngine {
 		
 		const targetBass = Math.min(1.05, compressedBass);
 		this.bassSpring.setTarget(targetBass);
+
+		// Beats swell on their own; without beat data the bass level keeps driving everything as before
+		const beat = analysis.beat
+			?? (analysis.kick !== undefined
+				? this.liveBeats.process(analysis.kick, analysis.bass?.strongest?.magnitude ?? 0)
+				: 0);
+		this.pulse.hit(Math.min(1, beat * intensityMultiplier * 0.5));
+
+		// The vignette has its own rhythm; an old reactivo.exe sends no kick and leaves it on the bass level
+		const rhythm = analysis.rhythm
+			?? (analysis.kick !== undefined
+				? this.liveRhythm.process(analysis.kick, analysis.energy ?? 0, songBpm || analysis.bpm || 0)
+				: null);
+		this.hasRhythm = rhythm !== null;
+		if (rhythm) {
+			this.vignette.feed(rhythm);
+			this.rhythmBPM = 60 / rhythm.period;
+		}
 
 		// 2. Broadband Energy Target
 		const rawEnergy = typeof analysis.energy === 'number' && Number.isFinite(analysis.energy) ? analysis.energy : 0.15;
@@ -400,8 +447,13 @@ export class AudioDynamicsEngine {
 		treble: number;
 		fluidPhase: number;
 		swirlPhase: number;
+		vignette: number | null;
+		vignetteLevel: number;
 	} {
-		const bass = Math.max(0, this.bassSpring.update(dt));
+		const bassLevel = Math.max(0, this.bassSpring.update(dt));
+		const pulse = this.pulse.update(dt);
+		// The clearer the beat, the more the bass level steps back to a calm bed under the pulses
+		const bass = Math.min(1.05, bassLevel * (1 - 0.65 * this.pulse.presence) + pulse * 0.75);
 		const energy = Math.max(0, this.energySpring.update(dt));
 		const treble = Math.max(0, this.trebleSpring.update(dt));
 
@@ -414,7 +466,13 @@ export class AudioDynamicsEngine {
 		this.fluidPhase += dt * flowVel;
 		this.swirlPhase += dt * (0.16 + energy * 0.28 + bass * 0.22) * bpmTempoFactor * this.fluidSpeed;
 
-		return { bass, energy, treble, fluidPhase: this.fluidPhase, swirlPhase: this.swirlPhase };
+		const vignette = this.vignette.update(dt);
+
+		return {
+			bass, energy, treble, fluidPhase: this.fluidPhase, swirlPhase: this.swirlPhase,
+			vignette: this.hasRhythm ? vignette : null,
+			vignetteLevel: this.vignette.level,
+		};
 	}
 
 	reset(): void {
@@ -422,6 +480,12 @@ export class AudioDynamicsEngine {
 		this.energySpring.reset();
 		this.trebleSpring.reset();
 		this.flowVelocitySpring.reset();
+		this.pulse.reset();
+		this.liveBeats.reset();
+		this.vignette.reset();
+		this.liveRhythm.reset();
+		this.hasRhythm = false;
+		this.rhythmBPM = 0;
 		this.fluidPhase = 0;
 		this.swirlPhase = 0;
 		this.currentBPM = 120;
@@ -762,6 +826,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 	private targetVignetteRgb: [number, number, number] = [255, 255, 255];
 	private hasInitializedColor = false;
 	private lastWsMessageTime = 0;
+	private usingPreload = false;
 	private smoothedFps = 0;
 	private lastTrackedBass = 0;
 	private lastDynamics = { bass: 0, energy: 0, treble: 0, fluidPhase: 0, swirlPhase: 0 };
@@ -807,6 +872,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 			circleDensity: 1,
 			circleOpacity: 1,
 			fluidSpeed: 1,
+			analysisSource: null,
 			...options,
 		};
 
@@ -1757,6 +1823,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 					if (Array.isArray(data) && data.length > 0) {
 						this.lastWsMessageTime = performance.now();
 						this.pendingAudioData = data[0];
+						this.options.analysisSource?.observeLive(data[0].kick, this.lastWsMessageTime);
 						
 						// Fire up the animation loop if it's not running
 						if (!this.animationFrameId) {
@@ -1885,7 +1952,8 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 		this.dynamicsEngine.updateAudio(
 			analysis,
 			trackedIntensity,
-			(this.options.intensityMultiplier ?? 2) * adaptiveIntensityMultiplier
+			(this.options.intensityMultiplier ?? 2) * adaptiveIntensityMultiplier,
+			this.options.analysisSource?.songBpm ?? 0
 		);
 
 		// Feed it more data so it learns what kind of track this is
@@ -2061,7 +2129,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 
 	private applyEffects(
 		frequency: number,
-		dynamics?: { bass: number; energy: number; treble: number; fluidPhase: number; swirlPhase?: number },
+		dynamics?: { bass: number; energy: number; treble: number; fluidPhase: number; swirlPhase?: number; vignette?: number | null; vignetteLevel?: number },
 		dt: number = 1 / 60
 	): void {
 		const saturation = this.options.colorSaturation ?? 1;
@@ -2093,6 +2161,13 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 		const effIntensity = dynamics ? Math.min(dynamics.bass, 1.15) : Math.min(this.state.currentIntensity, 1.15);
 		const effEnergy = dynamics ? dynamics.energy : Math.min(this.state.currentIntensity * 0.6, 1);
 
+		// Quiet passages keep a faint edge and small beats; the user's intensity scales both
+		const strength = (this.options.intensityMultiplier ?? 2) * 0.5;
+		const level = dynamics?.vignetteLevel ?? 0;
+		const edge = typeof dynamics?.vignette === 'number'
+			? Math.min(1.15, (level * 0.16 + dynamics.vignette * (0.55 + level * 0.45)) * strength)
+			: effIntensity;
+
 		// Render multi-layer blur box-shadow ONLY when color changes (zero per-frame re-rasterization at steady state)
 		if (vignetteColour !== this.lastAppliedVignetteColour) {
 			this.lastAppliedVignetteColour = vignetteColour;
@@ -2107,8 +2182,8 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 
 		// Temper vignette edge weight when WebGL Apple Fluid background is active so the mesh breathes cleanly
 		const targetVignetteOpacity = fluidOn
-			? Math.min(0.86, 0.18 + effIntensity * 0.56)
-			: Math.min(0.94, 0.26 + effIntensity * 0.56);
+			? Math.min(0.86, 0.16 + edge * 0.56)
+			: Math.min(0.94, 0.22 + edge * 0.56);
 		this.elements.vignette.style.opacity = targetVignetteOpacity.toFixed(3);
 
 		if (vignetteColour !== this.lastAppliedGlowColour) {
@@ -2121,7 +2196,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 				)
 			`;
 		}
-		const targetGlowOpacity = Math.min(0.76, 0.08 + effIntensity * 0.52 + effEnergy * 0.14);
+		const targetGlowOpacity = Math.min(0.76, 0.08 + edge * 0.52 + effEnergy * 0.14);
 		this.elements.glowLayer.style.opacity = targetGlowOpacity.toFixed(3);
 
 		if (fluidOn) {
@@ -2314,6 +2389,8 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 			wsConnected: this.isConnected(),
 			wsReadyState: this.ws?.readyState ?? WebSocket.CLOSED,
 			lastPacketAgeMs: this.lastWsMessageTime > 0 ? Math.round(performance.now() - this.lastWsMessageTime) : -1,
+			usingPreload: this.usingPreload,
+			syncMs: this.options.analysisSource?.syncMs ?? 0,
 			isNowPlayingVisible: !!this.options.isNowPlayingVisible,
 			animationRunning: this.animationFrameId !== null,
 			fps: Math.round(this.smoothedFps),
@@ -2330,9 +2407,10 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 				bass: this.lastDynamics.bass,
 				energy: this.lastDynamics.energy,
 				treble: this.lastDynamics.treble,
+				pulse: this.dynamicsEngine.vignette.value,
 				flowVelocity: this.dynamicsEngine.flowVelocitySpring.value,
 				fluidPhase: this.dynamicsEngine.fluidPhase,
-				bpm: this.dynamicsEngine.currentBPM,
+				bpm: this.dynamicsEngine.rhythmBPM || this.dynamicsEngine.currentBPM,
 				lerpFactor: this.options.lerpFactor,
 				isSustainedBass: this.adaptiveBassTracker.isSustainedBass,
 				lastFrequency: this.lastFrequency,
@@ -2452,17 +2530,20 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 			const instFps = 1 / dt;
 			this.smoothedFps = this.smoothedFps > 0 ? this.smoothedFps * 0.9 + instFps * 0.1 : instFps;
 
-			if (this.pendingAudioData) {
-				const analysis = this.pendingAudioData;
+			const preloaded = this.options.analysisSource?.poll(timestamp) ?? null;
+			this.usingPreload = preloaded !== null;
+			const frames = preloaded ?? (this.pendingAudioData ? [this.pendingAudioData] : []);
+			this.pendingAudioData = null;
+
+			for (const analysis of frames) {
 				this.update(analysis);
-				
-				if (analysis.bpm && this.options.useDynamicLerp) {
-					const targetLerp = this.lerpController.calculateBPMLerp(analysis.bpm);
-					const smoothLerp = this.lerpController.update(targetLerp, dt);
-					this.setLerpFactor(smoothLerp);
-				}
-				
-				this.pendingAudioData = null;
+			}
+
+			const latestBpm = frames[frames.length - 1]?.bpm;
+			if (latestBpm && this.options.useDynamicLerp) {
+				const targetLerp = this.lerpController.calculateBPMLerp(latestBpm);
+				const smoothLerp = this.lerpController.update(targetLerp, dt);
+				this.setLerpFactor(smoothLerp);
 			}
 
 			// Advance physical spring dynamics

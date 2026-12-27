@@ -61,6 +61,12 @@ Controls and behaviors:
 - It will attempt to reconnect when the WebSocket connection is lost (configurable).
 - The visualiser can be programmatically controlled via the exported helpers in the plugin code (see `src/index.ts`).
 
+## Preloaded analysis
+
+With an up-to-date `reactivo.exe`, the plugin asks it (over `ws://localhost:5343/timeline`) to analyse the current track a few seconds ahead of the playback position, plus the start of the next one. Parts you skip are not downloaded or analysed. Visuals then follow the playback position instead of trailing the captured audio.
+
+Live capture is still used while a stretch is being analysed, when the stream is encrypted, or with an older `reactivo.exe`. Use **Visual Sync Offset (ms)** to compensate for output latency such as Bluetooth, or turn off **Preload Track Analysis** to always use live capture.
+
 ## Settings
 
 This plugin exposes an example settings UI. You can view or extend the settings in [src/Settings.tsx](src/Settings.tsx).
@@ -87,6 +93,10 @@ The audio analysis server used by Reactivo is maintained in a separate project: 
 Files to note:
 - [src/index.ts](src/index.ts) — plugin lifecycle and connection logic
 - [src/giragira.ts](src/giragira.ts) — visualiser core, DOM/CSS logic and WS handling
+- [src/beatPulse.ts](src/beatPulse.ts) — beat picking and the pulse of the background
+- [src/rhythm.ts](src/rhythm.ts) — tempo and beat tracking for the vignette
+- [src/liveSync.ts](src/liveSync.ts) — keeps the preloaded analysis aligned with the sound
+- [src/trackTimeline.ts](src/trackTimeline.ts) — preloaded analysis client and playback clock
 - [src/Settings.tsx](src/Settings.tsx) — plugin settings UI
 - [src/ui-interface.ts](src/ui-interface.ts) — helper to locate the Now Playing container
 

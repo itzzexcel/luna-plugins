@@ -1,10 +1,11 @@
 import { LunaUnload, Tracer } from "@luna/core";
-import { MediaItem, redux } from "@luna/lib";
+import { MediaItem, PlayState, redux } from "@luna/lib";
 import { GetNPView, getFeatureFlag } from "./ui-interface";
 
 import createAudioVisualiser, { AudioVisualiserAPI } from "./giragira";
 import { DataStoreService } from "./Settings";
 import { DevDebugMenu } from "./devDebugMenu";
+import { TrackTimelines } from "./trackTimeline";
 
 export { Settings } from "./Settings";
 export const { trace, errSignal } = Tracer("[reactivo]");
@@ -30,6 +31,13 @@ export let fluidSpeed: number = (DataStoreService.fluidSpeed ?? 10) / 10;
 export let devDebugMenuEnabled: boolean = DataStoreService.devDebugMenuEnabled ?? false;
 export let backgroundMode: 'circles' | 'images' =
 	(DataStoreService.backgroundMode as 'circles' | 'images') || 'circles';
+
+// Outlives the visualiser so tracks keep preloading while Now Playing is closed
+const timelines = new TrackTimelines(
+	"ws://localhost:5343/timeline",
+	DataStoreService.preloadAnalysisEnabled ?? true,
+	DataStoreService.syncOffsetMs ?? 0,
+);
 
 // Utility functions
 async function sendAnalytics(event: string, extraData?: any) {
@@ -64,13 +72,13 @@ const initVisualiser = (): void => {
 	// 	console.log("[reactivo] installation screen skipped");
 	// }
 
-	if (DataStoreService.updateNeeded_2 === true) {
+	if (DataStoreService.updateNeeded_3 === true) {
 		try {
 			window.open(
 				"https://github.com/itzzexcel/reactivo/releases/latest",
 			);
 		} catch (e) { }
-		DataStoreService.updateNeeded_2 = false;
+		DataStoreService.updateNeeded_3 = false;
 	}
 
 	try {
@@ -104,6 +112,7 @@ const initVisualiser = (): void => {
 			circleOpacity: (DataStoreService.circleOpacity ?? circleOpacity * 10) / 10,
 			fluidSpeed: (DataStoreService.fluidSpeed ?? fluidSpeed * 10) / 10,
 			zIndex: 0,
+			analysisSource: timelines,
 		});
 	} catch (error) {
 		console.error("Failed to initialize visualiser:", error);
@@ -175,7 +184,13 @@ redux.intercept("player/SET_ACTIVE_DEVICE_SUCCESS", unloads, function (x: any) {
 	}
 });
 
+MediaItem.onPreload(unloads, (mediaItem: MediaItem) => {
+	timelines.setNext(mediaItem);
+});
+
 MediaItem.onMediaTransition(unloads, (mediaItem: MediaItem) => {
+	timelines.setCurrent(mediaItem);
+
 	if (!mediaItem) {
 		if (visualiser) {
 			visualiser.disconnect();
@@ -287,6 +302,14 @@ export function setFluidSpeed(value: number) {
 	}
 }
 
+export function setPreloadAnalysisEnabled(enabled: boolean) {
+	timelines.setEnabled(enabled);
+}
+
+export function setSyncOffsetMs(offsetMs: number) {
+	timelines.setOffsetMs(offsetMs);
+}
+
 export function setDevDebugMenuEnabled(enabled: boolean) {
 	devDebugMenuEnabled = enabled;
 	if (enabled) {
@@ -351,6 +374,7 @@ export function setDevDebugMenuEnabled(enabled: boolean) {
 
 // Cleanup
 unloads.add(() => {
+	timelines.destroy();
 	if (devMenu) {
 		try {
 			devMenu.destroy();
@@ -371,5 +395,10 @@ unloads.add(() => {
 
 // Initialization
 initWhenReady();
+MediaItem.fromPlaybackContext()
+	.then((mediaItem) => {
+		if (mediaItem) timelines.setCurrent(mediaItem, PlayState.currentTime);
+	})
+	.catch(() => { });
 
 export { initVisualiser, ensureVisualiserConnected };

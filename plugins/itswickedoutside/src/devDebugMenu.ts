@@ -51,6 +51,7 @@ export class DevDebugMenu {
 		energy: MeterRef;
 		treble: MeterRef;
 		flow: MeterRef;
+		beat: MeterRef;
 	};
 
 	private texStatus!: HTMLSpanElement;
@@ -296,6 +297,7 @@ export class DevDebugMenu {
 			energy: makeMeter('Energy', '#a78bfa'),
 			treble: makeMeter('Treble', '#f472b6'),
 			flow: makeMeter('Flow', '#34d399'),
+			beat: makeMeter('Beat', '#f472b6'),
 		};
 
 		wrap.appendChild(box);
@@ -520,7 +522,7 @@ export class DevDebugMenu {
 
 		this.statusRenderer.textContent = `${state.renderer.type === 'webgl' ? 'GL' : 'CSS'} ${state.renderer.width}x${state.renderer.height}`;
 		const ageText = state.lastPacketAgeMs >= 0 ? `${state.lastPacketAgeMs}ms` : '--';
-		this.statusWs.textContent = state.wsConnected ? `Open (${ageText})` : 'Closed';
+		this.statusWs.textContent = `${state.usingPreload ? `Preload ${state.syncMs >= 0 ? '+' : ''}${Math.round(state.syncMs)}ms` : 'Live'} · ${state.wsConnected ? ageText : 'Closed'}`;
 		this.statusNp.textContent = `${state.isNowPlayingVisible ? 'NP' : 'Bg'} · ${state.animationRunning ? 'Run' : 'Stop'}`;
 		this.statusBpm.textContent = `${Math.round(state.audio.bpm)} bpm${state.audio.isSustainedBass ? ' *' : ''}`;
 
@@ -528,6 +530,7 @@ export class DevDebugMenu {
 		this.setMeter(this.meters.energy, state.audio.energy, 1.0);
 		this.setMeter(this.meters.treble, state.audio.treble, 1.0);
 		this.setMeter(this.meters.flow, state.audio.flowVelocity, 2.5);
+		this.setMeter(this.meters.beat, state.audio.pulse, 1.0);
 
 		this.vignetteSwatch.style.background = `rgb(${state.visuals.vignetteRgb})`;
 		for (let i = 0; i < this.paletteSwatches.length; i++) {

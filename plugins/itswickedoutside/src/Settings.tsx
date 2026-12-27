@@ -20,6 +20,8 @@ import {
 	setCircleOpacity,
 	setFluidSpeed,
 	setDevDebugMenuEnabled,
+	setPreloadAnalysisEnabled,
+	setSyncOffsetMs,
 } from ".";
 import { ReactiveStore } from "@luna/core";
 
@@ -52,10 +54,13 @@ export const DataStoreService = await ReactiveStore.getPluginStorage(
 		circleOpacity: 10,
 		fluidSpeed: 10,
 		devDebugMenuEnabled: false,
+		preloadAnalysisEnabled: true,
+		syncOffsetMs: 0,
 		scale10xMigrated: false,
 		isFirstRan: false,
 		updateNeeded_1: false,
-		updateNeeded_2: true
+		updateNeeded_2: false,
+		updateNeeded_3: true
 	},
 );
 
@@ -119,6 +124,12 @@ export const Settings = () => {
 	);
 	const [devDebugMenuEnabled, setDevDebugMenuState] = React.useState<boolean>(
 		DataStoreService.devDebugMenuEnabled ?? false,
+	);
+	const [preloadAnalysis, setPreloadAnalysisState] = React.useState<boolean>(
+		DataStoreService.preloadAnalysisEnabled ?? true,
+	);
+	const [syncOffset, setSyncOffsetState] = React.useState<number>(
+		DataStoreService.syncOffsetMs ?? 0,
 	);
 
 	const onIntensityChange = React.useCallback((val?: any) => {
@@ -246,6 +257,23 @@ export const Settings = () => {
 		setFluidSpeed(clamped / 10);
 	}, []);
 
+	const onPreloadAnalysisChange = React.useCallback(
+		(_: unknown, checked?: boolean) => {
+			DataStoreService.preloadAnalysisEnabled = !!checked;
+			setPreloadAnalysisState(DataStoreService.preloadAnalysisEnabled);
+			setPreloadAnalysisEnabled(DataStoreService.preloadAnalysisEnabled);
+		},
+		[],
+	);
+
+	const onSyncOffsetChange = React.useCallback((val?: any) => {
+		if (isNaN(val)) val = 0;
+		const clamped = Math.max(-500, Math.min(500, Math.round(Number(val))));
+		DataStoreService.syncOffsetMs = clamped;
+		setSyncOffsetState(clamped);
+		setSyncOffsetMs(clamped);
+	}, []);
+
 	const onDevDebugMenuChange = React.useCallback(
 		(_: unknown, checked?: boolean) => {
 			DataStoreService.devDebugMenuEnabled = !!checked;
@@ -274,6 +302,21 @@ export const Settings = () => {
 				step={1}
 				desc="Multiplier for colour saturation of visual effects and atmosphere (1 = 0.1, 10 = 1.0, default: 10)"
 				onNumber={onColorSaturationChange}
+			/>
+			<AnySwitch
+				title="Preload Track Analysis"
+				checked={preloadAnalysis}
+				desc="Analyses the song a few seconds ahead so visuals land on the beat instead of trailing it. Downloads the parts you play once more; needs an updated reactivo.exe, otherwise live capture is used."
+				onChange={onPreloadAnalysisChange}
+			/>
+			<LunaNumberSetting
+				title="Visual Sync Offset (ms)"
+				value={syncOffset}
+				min={-500}
+				max={500}
+				step={5}
+				desc="Only with preload: positive shows visuals earlier, negative later (try -150 for Bluetooth headphones, default: 0)"
+				onNumber={onSyncOffsetChange}
 			/>
 			<AnySwitch
 				title="Dynamic Intensity (WIP)"
