@@ -759,6 +759,20 @@ div:has(> [class*="_profilePictureWithName"], > [data-test="beta-features-row-jo
     text-align: left !important;
 }
 
-[class*="_container_"]:has([class*="_searchField_"]:focus-within) {
-  background-color: rgba(0, 0, 0, 0.075) !important;
+[class*="_profileBackground"] {
+    max-width: calc(100vw - var(--sidebarWidth) - var(--playQueueWidth, 0px)) !important;
+}
+
+[data-test-page-name="artist"] {
+    overflow-x: hidden !important;
+    margin-top: 58px !important;
+}
+
+[data-test="header"] {
+    padding-bottom: 5px !important;
+}
+
+[data-test="play-button"] > svg {
+    max-width: 15px !important;
+    max-height: 15px !important;
 }
