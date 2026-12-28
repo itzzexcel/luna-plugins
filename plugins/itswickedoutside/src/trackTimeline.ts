@@ -1,4 +1,5 @@
 import { PlayState, Quality, redux, type MediaItem } from "@luna/lib";
+import { MotionReader, type MotionSource } from "./beatMotion";
 import { pickBeat, PulseSpring } from "./beatPulse";
 import type { AnalysisSource, AudioAnalysis } from "./giragira";
 import { LiveSync } from "./liveSync";
@@ -148,7 +149,7 @@ export class PlaybackClock {
 }
 
 /** The analysed parts of one track, stored by frame index. */
-export class Timeline implements RhythmSource {
+export class Timeline implements RhythmSource, MotionSource {
 	public readonly framesPerSec: number;
 	private readonly blocks = new Map<number, Float32Array>();
 	private endFrame = Infinity;
@@ -192,6 +193,10 @@ export class Timeline implements RhythmSource {
 		return this.get(index, FIELD.energy);
 	}
 
+	bass(index: number): number {
+		return this.get(index, FIELD.bassAverage);
+	}
+
 	/** First frame at or after index that still has to be analysed, or null when the rest is ready. */
 	firstMissing(index: number): number | null {
 		let i = Math.max(0, index);
@@ -217,6 +222,7 @@ export class TimelineReader {
 	private timeline: Timeline | null = null;
 	private lastIndex = -1;
 	private readonly rhythm = new RhythmTracker();
+	private readonly motion = new MotionReader();
 	private readonly pulseLead = (timeline: Timeline) => Math.round(PULSE_LEAD_SEC * timeline.framesPerSec);
 
 	/** Returns the frames due now, or null when the position has not been analysed yet. */
@@ -273,6 +279,7 @@ export class TimelineReader {
 				timeline.framesPerSec,
 				songBpm,
 			),
+			motion: this.motion.at(timeline, index, timeline.framesPerSec),
 		};
 	}
 }

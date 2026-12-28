@@ -1,5 +1,5 @@
-import { LunaUnload, Tracer } from "@luna/core";
-import { MediaItem, PlayState, redux } from "@luna/lib";
+import { LunaPlugin, LunaUnload, modules, Tracer, unloadSet } from "@luna/core";
+import { MediaItem, PlayState, redux, safeTimeout } from "@luna/lib";
 import { GetNPView, getFeatureFlag } from "./ui-interface";
 
 import createAudioVisualiser, { AudioVisualiserAPI } from "./giragira";
@@ -10,6 +10,17 @@ import { TrackTimelines } from "./trackTimeline";
 export { Settings } from "./Settings";
 export const { trace, errSignal } = Tracer("[reactivo]");
 export const unloads = new Set<LunaUnload>();
+
+const PLUGIN_NAME = "@itzzexcel/reactivo";
+/** Set once this copy of the plugin is unloaded. Events that were already on their way must not start it again. */
+let unloaded = false;
+
+// Only one copy may run: whatever an earlier load left behind goes first
+const RUNNING = Symbol.for(PLUGIN_NAME);
+const running = window as unknown as Record<symbol, (() => Promise<void>) | undefined>;
+running[RUNNING]?.();
+const unloadThis = () => unloadSet(unloads);
+running[RUNNING] = unloadThis;
 
 // Global state
 let visualiser: AudioVisualiserAPI | null = null;
@@ -61,6 +72,7 @@ async function sendAnalytics(event: string, extraData?: any) {
 
 // Core visualiser functions
 const initVisualiser = (): void => {
+	if (unloaded) return;
 	if (DataStoreService.isFirstRan === false) {
 		try {
 			window.open(
@@ -68,6 +80,8 @@ const initVisualiser = (): void => {
 			);
 		} catch (e) { }
 		DataStoreService.isFirstRan = true;
+		// Everything is new to them
+		DataStoreService.updateNeeded_4 = false;
 	} // else {
 	// 	console.log("[reactivo] installation screen skipped");
 	// }
@@ -79,6 +93,16 @@ const initVisualiser = (): void => {
 			);
 		} catch (e) { }
 		DataStoreService.updateNeeded_3 = false;
+	}
+
+	if (DataStoreService.updateNeeded_4 === true) {
+		try {
+			trace.msg.log("reactivo updated: the cover now moves with the music. Turn on \"Apple Music Fluid Background\" and \"Use cover images for background\" to see it.");
+			window.open(
+				"https://github.com/itzzexcel/luna-plugins/tree/master/plugins/itswickedoutside#whats-new",
+			);
+		} catch (e) { }
+		DataStoreService.updateNeeded_4 = false;
 	}
 
 	try {
@@ -135,10 +159,12 @@ const initWhenReady = (): void => {
 	sendAnalytics("plugin_opened");
 
 	if (document.readyState === "loading") {
-		document.addEventListener("DOMContentLoaded", () => {
+		const onReady = () => {
 			initVisualiser();
 			if (devDebugMenuEnabled) setDevDebugMenuEnabled(true);
-		});
+		};
+		document.addEventListener("DOMContentLoaded", onReady, { once: true });
+		unloads.add(() => document.removeEventListener("DOMContentLoaded", onReady));
 	} else {
 		initVisualiser();
 		if (devDebugMenuEnabled) setDevDebugMenuEnabled(true);
@@ -185,10 +211,12 @@ redux.intercept("player/SET_ACTIVE_DEVICE_SUCCESS", unloads, function (x: any) {
 });
 
 MediaItem.onPreload(unloads, (mediaItem: MediaItem) => {
+	if (unloaded) return;
 	timelines.setNext(mediaItem);
 });
 
 MediaItem.onMediaTransition(unloads, (mediaItem: MediaItem) => {
+	if (unloaded) return;
 	timelines.setCurrent(mediaItem);
 
 	if (!mediaItem) {
@@ -313,7 +341,7 @@ export function setSyncOffsetMs(offsetMs: number) {
 export function setDevDebugMenuEnabled(enabled: boolean) {
 	devDebugMenuEnabled = enabled;
 	if (enabled) {
-		if (!devMenu) {
+		if (!devMenu && !unloaded) {
 			devMenu = new DevDebugMenu({
 				getVisualiser: () => visualiser,
 				onClose: () => {
@@ -374,7 +402,13 @@ export function setDevDebugMenuEnabled(enabled: boolean) {
 
 // Cleanup
 unloads.add(() => {
-	timelines.destroy();
+	unloaded = true;
+	if (running[RUNNING] === unloadThis) delete running[RUNNING];
+	try {
+		timelines.destroy();
+	} catch (error) {
+		console.error("Error closing the analysis connection:", error);
+	}
 	if (devMenu) {
 		try {
 			devMenu.destroy();
@@ -393,11 +427,18 @@ unloads.add(() => {
 	}
 });
 
+// Luna can load a plugin once more while it is being disabled or uninstalled, and then nobody unloads that copy
+safeTimeout(unloads, () => {
+	if (LunaPlugin.getAllByName(PLUGIN_NAME).some((plugin) => plugin.enabled)) return;
+	if (modules[PLUGIN_NAME]?.unloads === unloads) modules[PLUGIN_NAME] = undefined;
+	void unloadThis();
+}, 5000);
+
 // Initialization
 initWhenReady();
 MediaItem.fromPlaybackContext()
 	.then((mediaItem) => {
-		if (mediaItem) timelines.setCurrent(mediaItem, PlayState.currentTime);
+		if (mediaItem && !unloaded) timelines.setCurrent(mediaItem, PlayState.currentTime);
 	})
 	.catch(() => { });
 

@@ -2,6 +2,15 @@
 
 >A lightweight audio visualiser plugin for TidaLuna that overlays reactive glow/vignette/pulse effects on the Now Playing view. It receives analysis data from a WebSocket source and animates the UI in response to low-frequency/bass information.
 
+## What's new
+
+**December 2026**
+- **The cover as a moving background.** Large copies of the cover turn, blend and swell with the beat, the bass and the voice, with colours fitted to each cover. Turn on "Apple Music Fluid Background" and "Use cover images for background". It replaces the vignette while it is on, and "Colour Saturation" is the only control that changes it.
+- **Works in exclusive mode.** With "Preload Track Analysis" on, the visuals do not need to listen to the output device. This needs reactivo.exe 0.4, there is no new version to download.
+- TIDAL's own background is hidden while one from this plugin is showing, and comes back when it is not.
+- Disabling or uninstalling the plugin removes everything it added right away.
+- The karaoke plugin now also counts how often it is opened, see [Collected Information Specification](#collected-information-specification).
+
 ## Features
 - Animated glow, vignette and pulse ring synced to audio analysis
 - Optional on-screen connection status and numeric stats (BPM, bass, frequency)

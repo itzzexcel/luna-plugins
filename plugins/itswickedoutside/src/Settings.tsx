@@ -60,7 +60,9 @@ export const DataStoreService = await ReactiveStore.getPluginStorage(
 		isFirstRan: false,
 		updateNeeded_1: false,
 		updateNeeded_2: false,
-		updateNeeded_3: true
+		updateNeeded_3: true,
+		/** Shows what is new once, there is nothing to download */
+		updateNeeded_4: true
 	},
 );
 
@@ -306,7 +308,7 @@ export const Settings = () => {
 			<AnySwitch
 				title="Preload Track Analysis"
 				checked={preloadAnalysis}
-				desc="Analyses the song a few seconds ahead so visuals land on the beat instead of trailing it. Downloads the parts you play once more; needs an updated reactivo.exe, otherwise live capture is used."
+				desc="Analyses the song a few seconds ahead so visuals land on the beat instead of trailing it. Does not listen to the output device, so it is also what drives the visuals in exclusive mode. Downloads the parts you play once more; needs an updated reactivo.exe, otherwise live capture is used."
 				onChange={onPreloadAnalysisChange}
 			/>
 			<LunaNumberSetting
@@ -354,7 +356,7 @@ export const Settings = () => {
 			<AnySwitch
 				title="Use cover images for background"
 				checked={backgroundMode === 'images'}
-				desc="Uses swirled, blurred album artwork layers (Apple Music Metal style) instead of fluid mesh gradient blobs."
+				desc="Moves and blurs the cover itself with the beat, the bass and the voice instead of drawing colour blobs. Turn on Apple Music Fluid Background too. It replaces the vignette, and only Colour Saturation changes it."
 				onChange={onBackgroundModeChange}
 			/>
 			<AnySwitch

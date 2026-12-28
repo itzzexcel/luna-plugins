@@ -1,9 +1,13 @@
 /**
- * Apple Music-inspired 2-pass WebGL Fluid & MeshGradient Renderer
- * Renders low-resolution (~320x180) fluid artwork swirls & mesh gradients
- * into an offscreen FBO and applies a 9-tap soft diffusion + IGN dithering pass.
+ * Apple Music-inspired WebGL background with two modes:
+ * 'images' draws the cover itself, see beatScene.ts.
+ * 'circles' renders a low-resolution mesh gradient from the cover's palette into an offscreen FBO
+ * and applies a 9-tap soft diffusion + IGN dithering pass. Also shown until the cover has loaded.
  * Keeps VRAM < 1.5 MB and allocates zero JS objects per animation frame.
  */
+
+import type { MotionState } from "./beatMotion";
+import { COVER_SIZE, CoverScene } from "./beatScene";
 
 export interface FluidRenderParams {
 	time: number;
@@ -17,6 +21,7 @@ export interface FluidRenderParams {
 	intensity: number;
 	apolMode: boolean;
 	mode: 'circles' | 'images';
+	motion: MotionState;
 	dt: number;
 }
 
@@ -30,11 +35,6 @@ interface Pass1Uniforms {
 	intensity: WebGLUniformLocation | null;
 	density: WebGLUniformLocation | null;
 	apolMode: WebGLUniformLocation | null;
-	mode: WebGLUniformLocation | null;
-	hasArtwork: WebGLUniformLocation | null;
-	transition: WebGLUniformLocation | null;
-	texPrev: WebGLUniformLocation | null;
-	texCurr: WebGLUniformLocation | null;
 	color0: WebGLUniformLocation | null;
 	color1: WebGLUniformLocation | null;
 	color2: WebGLUniformLocation | null;
@@ -54,8 +54,9 @@ interface Pass2Uniforms {
 	opacity: WebGLUniformLocation | null;
 }
 
-const ARTWORK_SIZE = 64;
 const FBO_SIZE = 256;
+/** The cover background is dithered pixel by pixel, more than this would not show. */
+const MAX_SCENE_WIDTH = 1920;
 
 const VERTEX_SHADER = `
 attribute vec2 a_position;
@@ -85,12 +86,6 @@ uniform float u_treble;
 uniform float u_intensity;
 uniform float u_density;
 uniform float u_apolMode;
-uniform float u_mode;
-uniform float u_hasArtwork;
-uniform float u_transition;
-
-uniform sampler2D u_texPrev;
-uniform sampler2D u_texCurr;
 
 uniform vec3 u_color0;
 uniform vec3 u_color1;
@@ -103,21 +98,6 @@ vec2 rotate2d(vec2 v, float angle) {
 	float s = sin(angle);
 	float c = cos(angle);
 	return vec2(c * v.x - s * v.y, s * v.x + c * v.y);
-}
-
-vec2 swirlCoord(vec2 p, vec2 center, float radius, float strength) {
-	vec2 rel = p - center;
-	float dist = length(rel);
-	float pct = clamp((radius - dist) / max(radius, 0.001), 0.0, 1.0);
-	float theta = pct * pct * strength;
-	return center + rotate2d(rel, theta);
-}
-
-vec3 sampleCrossfadedArtwork(vec2 p, float scale, vec2 pan) {
-	vec2 uv = p / max(scale, 0.1) + 0.5 + pan;
-	vec3 prevCol = texture2D(u_texPrev, uv).rgb;
-	vec3 currCol = texture2D(u_texCurr, uv).rgb;
-	return mix(prevCol, currCol, smoothstep(0.0, 1.0, u_transition));
 }
 
 float gaussianLobe(vec2 p, vec2 center, float radius) {
@@ -140,59 +120,7 @@ void main() {
 		: (1.0 - bassReact * 0.11);
 	p *= breathZoom;
 
-	if (u_mode > 0.5 && u_hasArtwork > 0.5) {
-		// Classic Apple Music Metal-style multi-layer twisted artwork swirl
-		float t = u_time;
-		float st = u_swirlTime;
-		float orbit = 0.28 + u_energy * 0.10;
-
-		vec2 c1 = vec2(sin(st * 0.53) * orbit, cos(st * 0.41) * orbit * 0.8);
-		vec2 c2 = vec2(cos(st * 0.67 + 1.4) * orbit, sin(st * 0.49 + 0.7) * orbit * 0.8);
-		vec2 c3 = vec2(sin(st * 0.37 + 2.6) * orbit * 1.1, cos(st * 0.61 + 2.1) * orbit);
-		vec2 c4 = vec2(cos(st * 0.43 + 4.1) * orbit, sin(st * 0.73 + 3.2) * orbit);
-
-		float torque = 2.6 + bassReact * 1.15 + u_energy * 0.55;
-
-		// Layer 1: Primary deep slow-rotating base
-		vec2 p1 = rotate2d(p, t * 0.11);
-		p1 = swirlCoord(p1, c1, 0.95, torque * sin(st * 0.35 + 0.4));
-		vec3 col1 = sampleCrossfadedArtwork(p1, 1.48, vec2(sin(t * 0.07), cos(t * 0.05)) * 0.06);
-
-		// Layer 2: Counter-rotating fluid fold
-		vec2 p2 = rotate2d(p, -t * 0.16 + 1.2);
-		p2 = swirlCoord(p2, c2, 1.05, -torque * cos(st * 0.31 + 1.1));
-		vec3 col2 = sampleCrossfadedArtwork(p2, 1.85, vec2(cos(t * 0.08), sin(t * 0.06)) * 0.08);
-
-		// Layer 3: Wide color field warp
-		vec2 p3 = rotate2d(p, t * 0.09 - 2.1);
-		p3 = swirlCoord(p3, c3, 1.15, torque * 0.85 * sin(st * 0.27 + 2.3));
-		vec3 col3 = sampleCrossfadedArtwork(p3, 2.25, vec2(sin(t * 0.05 + 1.0), cos(t * 0.07 + 2.0)) * 0.07);
-
-		// Layer 4: Luminous specular sheen layer (treble & bass bloom)
-		vec2 p4 = rotate2d(p, -t * 0.21 + 3.4);
-		p4 = swirlCoord(p4, c4, 0.88, -torque * 1.1 * (0.7 + trebleReact * 0.6));
-		vec3 col4 = sampleCrossfadedArtwork(p4, 1.32, vec2(cos(t * 0.09), sin(t * 0.08)) * 0.05);
-
-		float d2 = smoothstep(0.15, 0.55, u_density);
-		float d3 = smoothstep(0.45, 0.85, u_density);
-		float d4 = smoothstep(0.65, 1.0, u_density);
-
-		vec3 blended = mix(col1, col2, 0.46 * d2);
-		blended = mix(blended, col3, 0.36 * d3);
-
-		// Soft screen / plus-lighter luminous bloom on overlapping bright paint folds
-		float bloomWeight = (0.24 + bassReact * 0.34 + u_energy * 0.14) * (0.35 + 0.65 * d4);
-		vec3 screenGlow = 1.0 - (1.0 - blended) * (1.0 - col4 * bloomWeight);
-		vec3 finalCol = mix(blended, screenGlow, 0.72);
-
-		// Soft highlight rolloff so bright artwork doesn't flatten to pure white
-		finalCol = finalCol / (1.0 + finalCol * 0.22);
-
-		gl_FragColor = vec4(finalCol, 1.0);
-		return;
-	}
-
-	// Apple Music iOS 18 MeshGradient fluid shader ('circles' mode or fallback before artwork loads)
+	// Apple Music iOS 18 MeshGradient fluid shader
 	float t = u_time * 0.52;
 	float st = u_swirlTime * 0.72;
 
@@ -340,8 +268,7 @@ export class AppleFluidRenderer {
 	private quadBuffer: WebGLBuffer | null = null;
 	private fbo: WebGLFramebuffer | null = null;
 	private fboTex: WebGLTexture | null = null;
-	private texPrev: WebGLTexture | null = null;
-	private texCurr: WebGLTexture | null = null;
+	private scene: CoverScene | null = null;
 
 	private u1: Pass1Uniforms | null = null;
 	private u2: Pass2Uniforms | null = null;
@@ -351,8 +278,6 @@ export class AppleFluidRenderer {
 	private displayWidth = 1280;
 	private displayHeight = 720;
 
-	private hasArtwork = false;
-	private transition = 1.0;
 	private lastPixels: Uint8Array | null = null;
 
 	private currentColors = new Float32Array(18);
@@ -412,18 +337,18 @@ export class AppleFluidRenderer {
 	}
 
 	/**
-	 * Extracts pre-softened 64x64 RGBA pixels from an HTMLImageElement while immediately
-	 * freeing temporary canvas GPU backing memory.
+	 * Reads the cover as COVER_SIZE squared RGBA, sharp, first row on top, and immediately
+	 * frees the temporary canvas memory.
 	 */
 	public static extractArtworkPixels(img: HTMLImageElement): Uint8Array | null {
-		const w = img.naturalWidth || img.width;
-		const h = img.naturalHeight || img.height;
+		let w = img.naturalWidth || img.width;
+		let h = img.naturalHeight || img.height;
 		if (w <= 0 || h <= 0) return null;
 
 		const canvas = AppleFluidRenderer.sharedSampleCanvas ?? document.createElement('canvas');
 		AppleFluidRenderer.sharedSampleCanvas = canvas;
-		canvas.width = ARTWORK_SIZE;
-		canvas.height = ARTWORK_SIZE;
+		canvas.width = Math.max(w, COVER_SIZE);
+		canvas.height = Math.max(h, COVER_SIZE);
 
 		const ctx = canvas.getContext('2d', { willReadFrequently: true });
 		if (!ctx) {
@@ -433,12 +358,17 @@ export class AppleFluidRenderer {
 		}
 
 		try {
-			// Pre-blur slightly oversized so mirrored repeat edges stay rich without dark border bleed
-			ctx.filter = 'blur(5px)';
-			ctx.drawImage(img, -6, -6, ARTWORK_SIZE + 12, ARTWORK_SIZE + 12);
-			ctx.filter = 'none';
-			const imgData = ctx.getImageData(0, 0, ARTWORK_SIZE, ARTWORK_SIZE);
-			return new Uint8Array(imgData.data);
+			ctx.imageSmoothingQuality = 'high';
+			ctx.globalCompositeOperation = 'copy';
+			ctx.drawImage(img, 0, 0, w, h);
+			// Halving step by step keeps fine patterns from flickering in
+			while (Math.min(w, h) >= COVER_SIZE * 4) {
+				ctx.drawImage(canvas, 0, 0, w, h, 0, 0, w >> 1, h >> 1);
+				w >>= 1;
+				h >>= 1;
+			}
+			ctx.drawImage(canvas, 0, 0, w, h, 0, 0, COVER_SIZE, COVER_SIZE);
+			return new Uint8Array(ctx.getImageData(0, 0, COVER_SIZE, COVER_SIZE).data);
 		} catch {
 			return null;
 		} finally {
@@ -491,11 +421,6 @@ export class AppleFluidRenderer {
 			intensity: gl.getUniformLocation(pass1, 'u_intensity'),
 			density: gl.getUniformLocation(pass1, 'u_density'),
 			apolMode: gl.getUniformLocation(pass1, 'u_apolMode'),
-			mode: gl.getUniformLocation(pass1, 'u_mode'),
-			hasArtwork: gl.getUniformLocation(pass1, 'u_hasArtwork'),
-			transition: gl.getUniformLocation(pass1, 'u_transition'),
-			texPrev: gl.getUniformLocation(pass1, 'u_texPrev'),
-			texCurr: gl.getUniformLocation(pass1, 'u_texCurr'),
 			color0: gl.getUniformLocation(pass1, 'u_color0'),
 			color1: gl.getUniformLocation(pass1, 'u_color1'),
 			color2: gl.getUniformLocation(pass1, 'u_color2'),
@@ -536,34 +461,10 @@ export class AppleFluidRenderer {
 			return false;
 		}
 
-		// Power-of-two 64x64 artwork textures with MIRRORED_REPEAT
-		const blankPixels = new Uint8Array(ARTWORK_SIZE * ARTWORK_SIZE * 4);
-		for (let i = 0; i < blankPixels.length; i += 4) {
-			blankPixels[i] = 18;
-			blankPixels[i + 1] = 20;
-			blankPixels[i + 2] = 26;
-			blankPixels[i + 3] = 255;
-		}
-
-		this.texPrev = this.createArtworkTexture(gl, this.lastPixels ?? blankPixels);
-		this.texCurr = this.createArtworkTexture(gl, this.lastPixels ?? blankPixels);
-		if (!this.texPrev || !this.texCurr) return false;
+		this.scene = new CoverScene(gl, (fragment) => this.createProgram(gl, VERTEX_SHADER, fragment));
+		if (this.lastPixels) this.scene.setCover(this.lastPixels);
 
 		return true;
-	}
-
-	private createArtworkTexture(gl: WebGLRenderingContext, pixels: Uint8Array): WebGLTexture | null {
-		const tex = gl.createTexture();
-		if (!tex) return null;
-		gl.bindTexture(gl.TEXTURE_2D, tex);
-		gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-		gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ARTWORK_SIZE, ARTWORK_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-		gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-		return tex;
 	}
 
 	private createProgram(gl: WebGLRenderingContext, vsSource: string, fsSource: string): WebGLProgram | null {
@@ -617,39 +518,18 @@ export class AppleFluidRenderer {
 		if (this.destroyed || !this.gl || this.contextLost) return;
 		this.displayWidth = Math.max(128, containerWidth);
 		this.displayHeight = Math.max(128, containerHeight);
-		if (this.canvas.width !== this.fboWidth || this.canvas.height !== this.fboHeight) {
-			this.canvas.width = this.fboWidth;
-			this.canvas.height = this.fboHeight;
-		}
+	}
+
+	/** Changing the size clears the canvas, so only when it really changes. */
+	private setCanvasSize(width: number, height: number): void {
+		if (this.canvas.width !== width) this.canvas.width = width;
+		if (this.canvas.height !== height) this.canvas.height = height;
 	}
 
 	public setArtworkPixels(pixels: Uint8Array): void {
-		if (this.destroyed || pixels.length !== ARTWORK_SIZE * ARTWORK_SIZE * 4) return;
-		const gl = this.gl;
-		if (!gl || this.contextLost || !this.texPrev || !this.texCurr) {
-			this.lastPixels = new Uint8Array(pixels);
-			this.hasArtwork = true;
-			return;
-		}
-
-		gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
-		if (!this.hasArtwork || !this.lastPixels) {
-			gl.bindTexture(gl.TEXTURE_2D, this.texPrev);
-			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ARTWORK_SIZE, ARTWORK_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-			gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
-			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ARTWORK_SIZE, ARTWORK_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-			this.transition = 1.0;
-		} else {
-			gl.bindTexture(gl.TEXTURE_2D, this.texPrev);
-			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ARTWORK_SIZE, ARTWORK_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.lastPixels);
-			gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
-			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, ARTWORK_SIZE, ARTWORK_SIZE, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-			this.transition = 0.0;
-		}
-		gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-
-		this.lastPixels = new Uint8Array(pixels);
-		this.hasArtwork = true;
+		if (this.destroyed || pixels === this.lastPixels || pixels.length !== COVER_SIZE * COVER_SIZE * 4) return;
+		this.lastPixels = pixels;
+		if (!this.contextLost) this.scene?.setCover(pixels);
 	}
 
 	public setPalette(paletteRgbStrings: string[]): void {
@@ -697,14 +577,22 @@ export class AppleFluidRenderer {
 			this.currentColors[i] += (this.targetColors[i] - this.currentColors[i]) * colorLerp;
 		}
 
-		// Smooth crossfade for artwork textures (~1.15s)
-		if (this.transition < 1.0) {
-			this.transition = Math.min(1.0, this.transition + clampedDt / 1.15);
-		}
-
 		gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuffer);
 		gl.enableVertexAttribArray(0);
 		gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+		if (params.mode === 'images' && this.scene?.isReady) {
+			const scale = Math.min(1, MAX_SCENE_WIDTH / this.displayWidth);
+			this.setCanvasSize(Math.round(this.displayWidth * scale), Math.round(this.displayHeight * scale));
+			const drawn = this.scene.render(this.displayWidth, this.displayHeight, {
+				motion: params.motion,
+				saturation: params.saturation,
+				inward: params.apolMode,
+				dt: clampedDt,
+			});
+			if (drawn) return;
+		}
+		this.setCanvasSize(this.fboWidth, this.fboHeight);
 
 		// --- PASS 1: Render fluid composition to offscreen FBO ---
 		gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
@@ -721,17 +609,6 @@ export class AppleFluidRenderer {
 		gl.uniform1f(u1.intensity, params.intensity);
 		gl.uniform1f(u1.density, params.density);
 		gl.uniform1f(u1.apolMode, params.apolMode ? 1.0 : 0.0);
-		gl.uniform1f(u1.mode, params.mode === 'images' ? 1.0 : 0.0);
-		gl.uniform1f(u1.hasArtwork, this.hasArtwork ? 1.0 : 0.0);
-		gl.uniform1f(u1.transition, this.transition);
-
-		gl.activeTexture(gl.TEXTURE0);
-		gl.bindTexture(gl.TEXTURE_2D, this.texPrev);
-		gl.uniform1i(u1.texPrev, 0);
-
-		gl.activeTexture(gl.TEXTURE1);
-		gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
-		gl.uniform1i(u1.texCurr, 1);
 
 		const c = this.currentColors;
 		gl.uniform3f(u1.color0, c[0], c[1], c[2]);
@@ -777,10 +654,10 @@ export class AppleFluidRenderer {
 		return {
 			isSupported: this.isSupported,
 			contextLost: this.contextLost,
-			fboWidth: this.fboWidth,
-			fboHeight: this.fboHeight,
-			hasArtwork: this.hasArtwork,
-			transition: this.transition,
+			fboWidth: this.canvas.width,
+			fboHeight: this.canvas.height,
+			hasArtwork: !!this.lastPixels,
+			transition: this.scene?.transition ?? 1,
 		};
 	}
 
@@ -815,16 +692,14 @@ export class AppleFluidRenderer {
 		if (this.pass2Program) gl.deleteProgram(this.pass2Program);
 		if (this.quadBuffer) gl.deleteBuffer(this.quadBuffer);
 		if (this.fboTex) gl.deleteTexture(this.fboTex);
-		if (this.texPrev) gl.deleteTexture(this.texPrev);
-		if (this.texCurr) gl.deleteTexture(this.texCurr);
+		this.scene?.destroy();
 		if (this.fbo) gl.deleteFramebuffer(this.fbo);
 
 		this.pass1Program = null;
 		this.pass2Program = null;
 		this.quadBuffer = null;
 		this.fboTex = null;
-		this.texPrev = null;
-		this.texCurr = null;
+		this.scene = null;
 		this.fbo = null;
 	}
 

@@ -12,6 +12,7 @@ import {
 	retrieveCoverArtDataUnified,
 } from "./ui-interface";
 import { AppleFluidRenderer } from "./appleFluidRenderer";
+import { BeatMotion, LiveMotionReader, type MotionFrame, type MotionState } from "./beatMotion";
 import { LiveBeatDetector, PulseSpring } from "./beatPulse";
 import { LiveRhythm, VignettePulse, type RhythmFrame } from "./rhythm";
 
@@ -42,6 +43,8 @@ export interface AudioAnalysis {
 	beat?: number;
 	/** Beat of the vignette, already placed (preloaded frames). */
 	rhythm?: RhythmFrame;
+	/** What moves the cover background (preloaded frames). */
+	motion?: MotionFrame;
 	utime?: number | bigint;
 }
 
@@ -370,6 +373,8 @@ export class AudioDynamicsEngine {
 	public vignette = new VignettePulse();                       // Follows the song's beat, only drives the vignette and glow
 	private liveRhythm = new LiveRhythm();
 	private hasRhythm = false;
+	public motion = new BeatMotion();                            // Moves the cover background
+	private liveMotion = new LiveMotionReader();
 	public rhythmBPM: number = 0;
 
 	public fluidPhase: number = 0;
@@ -426,7 +431,16 @@ export class AudioDynamicsEngine {
 		if (rhythm) {
 			this.vignette.feed(rhythm);
 			this.rhythmBPM = 60 / rhythm.period;
+			// Preloaded accents arrive early, live ones when they are already heard
+			this.motion.beat(rhythm.accent, analysis.rhythm ? VignettePulse.RISE_SEC : BeatMotion.RISE_SEC);
 		}
+
+		const loudness = analysis.energy ?? 0;
+		const bassScale = (analysis.version ?? 1) >= 2 ? 1 : 2048;
+		this.motion.feed(analysis.motion
+			?? (loudness > 0
+				? this.liveMotion.process(analysis.kick ?? 0, loudness, (analysis.bass?.average ?? 0) * bassScale)
+				: null));
 
 		// 2. Broadband Energy Target
 		const rawEnergy = typeof analysis.energy === 'number' && Number.isFinite(analysis.energy) ? analysis.energy : 0.15;
@@ -449,6 +463,7 @@ export class AudioDynamicsEngine {
 		swirlPhase: number;
 		vignette: number | null;
 		vignetteLevel: number;
+		motion: MotionState;
 	} {
 		const bassLevel = Math.max(0, this.bassSpring.update(dt));
 		const pulse = this.pulse.update(dt);
@@ -467,11 +482,13 @@ export class AudioDynamicsEngine {
 		this.swirlPhase += dt * (0.16 + energy * 0.28 + bass * 0.22) * bpmTempoFactor * this.fluidSpeed;
 
 		const vignette = this.vignette.update(dt);
+		this.motion.step(dt);
 
 		return {
 			bass, energy, treble, fluidPhase: this.fluidPhase, swirlPhase: this.swirlPhase,
 			vignette: this.hasRhythm ? vignette : null,
 			vignetteLevel: this.vignette.level,
+			motion: this.motion,
 		};
 	}
 
@@ -484,6 +501,8 @@ export class AudioDynamicsEngine {
 		this.liveBeats.reset();
 		this.vignette.reset();
 		this.liveRhythm.reset();
+		this.motion.reset();
+		this.liveMotion.reset();
 		this.hasRhythm = false;
 		this.rhythmBPM = 0;
 		this.fluidPhase = 0;
@@ -768,6 +787,9 @@ class SongAdaptationController {
 export class AudioVisualiser implements AudioVisualiserAPI {
 	private overlayWrapper: HTMLElement;
 	private container: HTMLElement;
+	/** Nothing may start again after this, whatever still arrives late. */
+	private destroyed = false;
+	private changedContainerPosition = false;
 	public ws: WebSocket | null = null;
 	private reconnectTimeout: number | null = null;
 	private reconnectAttempts = 0;
@@ -932,6 +954,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 		const position = window.getComputedStyle(this.container).position;
 		if (position === 'static') {
 			this.container.style.position = 'relative';
+			this.changedContainerPosition = true;
 		}
 	}
 
@@ -948,6 +971,19 @@ export class AudioVisualiser implements AudioVisualiserAPI {
             isolation: isolate !important;
             z-index: ${this.options.zIndex} !important;
         `;
+		// TIDAL puts its own background back on every opening, sometimes on top of this one. The rule lives inside the
+		// overlay, so TIDAL's background returns by itself as soon as the overlay is gone.
+		const style = document.createElement('style');
+		style.textContent = `
+			section:has(> [data-reactivo-background="on"]) > [class*="_background_"] {
+				display: none !important;
+			}
+			/* Without it a background at partial opacity would show the page below Now Playing */
+			[data-reactivo-background="on"] {
+				background: #000;
+			}
+		`;
+		wrapper.appendChild(style);
 		this.container.appendChild(wrapper);
 		return wrapper;
 	}
@@ -1315,7 +1351,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 			}
 		}
 
-		// Cap imageCache to max 15 entries (15 * 16KB pixels = ~240KB max)
+		// Cap imageCache to max 15 entries (15 * 64KB pixels = ~1MB max)
 		if (this.imageCache.size >= 15) {
 			const oldestKey = this.imageCache.keys().next().value;
 			if (oldestKey) this.imageCache.delete(oldestKey);
@@ -1806,11 +1842,9 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 
 	// Handle WebSocket connection stuff
 	private connect(): void {
+		if (this.destroyed) return;
 		try {
-			if (this.ws) {
-				this.ws.close();
-				this.ws = null;
-			}
+			this.disconnect();
 			this.ws = new WebSocket(this.options.wsUrl);
 
 			this.ws.onopen = () => {
@@ -1852,6 +1886,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 	}
 
 	private scheduleReconnect(): void {
+		if (this.destroyed || this.reconnectTimeout !== null) return;
 		if (this.reconnectAttempts >= this.options.maxReconnectAttempts) {
 			return;
 		}
@@ -1860,6 +1895,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 		const delay = this.options.reconnectDelay * this.reconnectAttempts;
 
 		this.reconnectTimeout = window.setTimeout(() => {
+			this.reconnectTimeout = null;
 			this.connect();
 		}, delay);
 	}
@@ -2067,6 +2103,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 	}
 
 	public async updateCoverArt(specifiedUrl?: string, retryOnMiss = false): Promise<void> {
+		if (this.destroyed) return;
 		this.attachCoverArtObserver();
 
 		if (retryOnMiss) {
@@ -2100,6 +2137,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 
 		try {
 			const { colour, palette, pixels } = await this.fetchCoverArtData(coverUrl);
+			if (this.destroyed) return;
 			this.cachedVignetteColour = colour && colour !== '255, 255, 255' ? colour : '255, 255, 255';
 			this.setTargetVignetteColor(this.cachedVignetteColour);
 			this.cachedAtmospherePalette = palette;
@@ -2129,7 +2167,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 
 	private applyEffects(
 		frequency: number,
-		dynamics?: { bass: number; energy: number; treble: number; fluidPhase: number; swirlPhase?: number; vignette?: number | null; vignetteLevel?: number },
+		dynamics?: { bass: number; energy: number; treble: number; fluidPhase: number; swirlPhase?: number; vignette?: number | null; vignetteLevel?: number; motion?: MotionState },
 		dt: number = 1 / 60
 	): void {
 		const saturation = this.options.colorSaturation ?? 1;
@@ -2158,6 +2196,14 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 		const cssFallbackOn = enhancedOn || (wantFluid && this.fluidInitFailed);
 		this.apolMusicWannabeEnabled = DataStoreService.apolMusicWannabeEnabled ?? false;
 
+		// The moving cover looks as on the phone: the controls of the circles and the vignette do not apply to it
+		const drawsCover = fluidOn && this.options.backgroundMode === 'images' && this.fluidRenderer!.getDebugInfo().hasArtwork;
+		const isVisible = drawsCover || ((this.options.circleOpacity ?? 1) > 0 && (this.options.circleDensity ?? 1) > 0);
+		const background = (fluidOn || cssFallbackOn) && isVisible ? 'on' : 'off';
+		if (this.overlayWrapper.dataset.reactivoBackground !== background) {
+			this.overlayWrapper.dataset.reactivoBackground = background;
+		}
+
 		const effIntensity = dynamics ? Math.min(dynamics.bass, 1.15) : Math.min(this.state.currentIntensity, 1.15);
 		const effEnergy = dynamics ? dynamics.energy : Math.min(this.state.currentIntensity * 0.6, 1);
 
@@ -2184,7 +2230,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 		const targetVignetteOpacity = fluidOn
 			? Math.min(0.86, 0.16 + edge * 0.56)
 			: Math.min(0.94, 0.22 + edge * 0.56);
-		this.elements.vignette.style.opacity = targetVignetteOpacity.toFixed(3);
+		this.elements.vignette.style.opacity = drawsCover ? '0' : targetVignetteOpacity.toFixed(3);
 
 		if (vignetteColour !== this.lastAppliedGlowColour) {
 			this.lastAppliedGlowColour = vignetteColour;
@@ -2197,7 +2243,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 			`;
 		}
 		const targetGlowOpacity = Math.min(0.76, 0.08 + edge * 0.52 + effEnergy * 0.14);
-		this.elements.glowLayer.style.opacity = targetGlowOpacity.toFixed(3);
+		this.elements.glowLayer.style.opacity = drawsCover ? '0' : targetGlowOpacity.toFixed(3);
 
 		if (fluidOn) {
 			if (this.atmosphereLayer) {
@@ -2215,6 +2261,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 				intensity: this.options.intensityMultiplier,
 				apolMode: this.apolMusicWannabeEnabled,
 				mode: this.options.backgroundMode,
+				motion: dynamics?.motion ?? this.dynamicsEngine.motion,
 				dt,
 			});
 		} else if (cssFallbackOn) {
@@ -2439,6 +2486,7 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 		this.dynamicsEngine.bassSpring.setTarget(bass);
 		this.dynamicsEngine.energySpring.setTarget(energy);
 		this.dynamicsEngine.trebleSpring.setTarget(treble);
+		this.dynamicsEngine.motion.beat(Math.min(1, bass), BeatMotion.RISE_SEC);
 		this.updateTargetValues(bass);
 
 		if (this.debugPulseTimer !== null) {
@@ -2522,9 +2570,13 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 	};
 
 	private startAnimationLoop(): void {
+		if (this.destroyed) return;
+		this.stopAnimationLoop();
 		let lastTimestamp = performance.now();
 
 		const animate = (timestamp: number) => {
+			// Asked for first, so that anything below can still stop the loop
+			this.animationFrameId = requestAnimationFrame(animate);
 			const dt = Math.max(0.001, Math.min((timestamp - lastTimestamp) * 0.001, 0.1));
 			lastTimestamp = timestamp;
 			const instFps = 1 / dt;
@@ -2558,9 +2610,6 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 				this.applyLerping(dt);
 				this.applyEffects(this.lastFrequency, dynamics, dt);
 			}
-			
-			// Keep it going
-			this.animationFrameId = requestAnimationFrame(animate);
 		};
 		
 		this.animationFrameId = requestAnimationFrame(animate);
@@ -2574,6 +2623,15 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 	}
 
 	public destroy(): void {
+		if (this.destroyed) return;
+		this.destroyed = true;
+
+		// What can be seen or keeps running goes first, a failure further down must not leave it behind
+		this.stopAnimationLoop();
+		this.overlayWrapper?.remove();
+		if (this.changedContainerPosition) this.container.style.position = '';
+		this.disconnect();
+		this.stopMemorySweep();
 		document.removeEventListener('visibilitychange', this.onVisibilityChange);
 		if (this.debugPulseTimer !== null) {
 			clearTimeout(this.debugPulseTimer);
@@ -2587,14 +2645,8 @@ export class AudioVisualiser implements AudioVisualiserAPI {
 		this.resizeObserver = null;
 		this.fluidRenderer?.destroy();
 		this.fluidRenderer = null;
-		this.stopMemorySweep();
-		this.disconnect();
-		this.stopAnimationLoop();
 		this.adaptiveBassTracker?.reset();
 		this.dynamicsEngine?.reset();
-		if (this.overlayWrapper?.parentNode) {
-			this.overlayWrapper.parentNode.removeChild(this.overlayWrapper);
-		}
 		this.atmosphereCircles = [];
 		this.imageCache.clear();
 		this.lastCoverUrl = null;

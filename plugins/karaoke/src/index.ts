@@ -392,6 +392,25 @@ export function clearStemCache(): void {
 	bridge.clearCache();
 }
 
+/** Counts how often the plugin is opened, with the same data reactivo sends (see the README). */
+async function sendAnalytics(event: string): Promise<void> {
+	try {
+		await fetch("https://reactivo.excelzzz.workers.dev/", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				event,
+				timestamp: new Date().toISOString(),
+				userAgent: navigator.userAgent,
+			}),
+		});
+	} catch (error) {
+		console.error("[karaoke] Failed to send analytics:", error);
+	}
+}
+
+void sendAnalytics("karaoke_opened");
+
 unloads.add(() => {
 	clearInterval(syncTimerId);
 	bridge.destroy();

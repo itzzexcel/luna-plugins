@@ -67,7 +67,8 @@ function foldPeriod(seconds: number): number {
 	return period;
 }
 
-function reference(values: Float32Array, floor: number): number {
+/** What counts as a strong value among these. */
+export function reference(values: Float32Array, floor: number): number {
 	let sum = 0;
 	let count = 0;
 	for (const value of values) {
